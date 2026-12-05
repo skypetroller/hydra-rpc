@@ -20,19 +20,44 @@ def get_process_start_tick(pid):
         return None
 
 
-def session_start(sessions, game, current_tick=None):
-    record = sessions.get(game["exe"])
+_BOOT_ID = None
+
+
+def get_boot_id():
+    """Kernel boot id, used to disambiguate PID/start-tick reuse across boots."""
+    global _BOOT_ID
+    if _BOOT_ID is None:
+        try:
+            with open("/proc/sys/kernel/random/boot_id", "r") as boot_file:
+                _BOOT_ID = boot_file.read().strip()
+        except OSError:
+            _BOOT_ID = ""
+    return _BOOT_ID
+
+
+def session_key(exe, pid, start_tick, boot=None):
+    if boot is None:
+        boot = get_boot_id()
+    return f"{boot}:{pid}:{start_tick}:{exe}"
+
+
+def session_start(sessions, game, current_tick=None, boot=None):
+    if boot is None:
+        boot = get_boot_id()
     now_ms = int(time.time() * 1000)
     if current_tick is None:
         current_tick = get_process_start_tick(game["pid"])
+    record = sessions.get(
+        session_key(game["exe"], game["pid"], current_tick, boot)
+    )
     if isinstance(record, dict):
         try:
             start_ms = int(record["start_ms"])
-            start_tick = int(record["start_tick"])
             if (
                 current_tick is not None
+                and record.get("boot_id") == boot
                 and int(record["pid"]) == game["pid"]
-                and start_tick == current_tick
+                and int(record["start_tick"]) == current_tick
                 and 0 < start_ms <= now_ms
             ):
                 return start_ms
@@ -360,7 +385,6 @@ def scan_processes(blocklist, hydra_markers=None, emulators_enabled=False, mark_
                         break
         if profile is None:
             continue
-        settings = EMULATOR_PROFILES[profile]
         if stats is not None:
             stats["emulator_candidates"] = stats.get("emulator_candidates", 0) + 1
         rom_path = extract_emulator_rom(profile, decoded)

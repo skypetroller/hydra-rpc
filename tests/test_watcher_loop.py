@@ -40,6 +40,61 @@ class FakeClock:
 
 
 class WatcherDatabaseRefreshTests(unittest.TestCase):
+    def test_empty_initial_index_uses_fast_retry(self):
+        calls = []
+
+        def fake_interval(_cfg, stale_fallback=False, empty=False, failures=0):
+            calls.append((stale_fallback, empty, failures))
+            return 60
+
+        cfg = dict(NAMESPACE["DEFAULT_CONFIG"])
+        args = NAMESPACE["parse_args"](["--dry-run"])
+        with patch.dict(NAMESPACE, {
+            "db_refresh_interval": fake_interval,
+            "_DB_INFO": {"stale_fallback": False},
+            "load_sessions": lambda: {},
+        }):
+            NAMESPACE["Watcher"](cfg, {}, args, "/tmp/discord-ipc")
+
+        self.assertEqual(calls, [(False, True, 1)])
+
+    def test_non_empty_initial_index_uses_normal_ttl(self):
+        calls = []
+
+        def fake_interval(_cfg, stale_fallback=False, empty=False, failures=0):
+            calls.append((stale_fallback, empty, failures))
+            return 604800
+
+        cfg = dict(NAMESPACE["DEFAULT_CONFIG"])
+        args = NAMESPACE["parse_args"](["--dry-run"])
+        with patch.dict(NAMESPACE, {
+            "db_refresh_interval": fake_interval,
+            "_DB_INFO": {"stale_fallback": False},
+            "load_sessions": lambda: {},
+        }):
+            NAMESPACE["Watcher"](cfg, {"old.exe": ("1", "Old")}, args, "/tmp/discord-ipc")
+
+        self.assertEqual(calls, [(False, False, 0)])
+
+    def test_request_stop_only_sets_the_flag(self):
+        cfg = dict(NAMESPACE["DEFAULT_CONFIG"])
+        args = NAMESPACE["parse_args"](["--dry-run"])
+        closed = []
+        with patch.dict(NAMESPACE, {
+            "_DB_INFO": {"stale_fallback": False},
+            "load_sessions": lambda: {},
+        }):
+            watcher = NAMESPACE["Watcher"](
+                cfg, {"old.exe": ("1", "Old")}, args, "/tmp/discord-ipc"
+            )
+        with patch.dict(NAMESPACE, {
+            "close_state": lambda state: closed.append(state),
+            "save_sessions": lambda sessions: closed.append(sessions),
+        }):
+            watcher.request_stop()
+        self.assertTrue(watcher.stop_requested)
+        self.assertEqual(closed, [])
+
     def run_watcher(self, refresh_result):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -59,7 +114,7 @@ class WatcherDatabaseRefreshTests(unittest.TestCase):
             "CONFIG_PATH": str(Path(directory.name) / "config.json"),
             "SESSION_CACHE": str(Path(directory.name) / "sessions.json"),
             "load_db": lambda _cfg: OLD_INDEX,
-            "db_refresh_interval": lambda _cfg, _stale=None: 100,
+            "db_refresh_interval": lambda _cfg, _stale=None, **_kwargs: 100,
             "refresh_db_index": fake_refresh,
             "scan_processes": lambda *_args, **_kwargs: {},
             "choose_games": fake_choose_games,

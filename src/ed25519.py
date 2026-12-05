@@ -104,24 +104,19 @@ def _ed_scalar_from_digest(digest):
     return 2**254 + sum(2**i * _ed_bit(digest, i) for i in range(3, 254))
 
 
-def ed25519_public_key(seed):
-    if len(seed) != ED25519_SEED_SIZE:
-        raise ValueError("Ed25519 seed must be 32 bytes")
-    digest = hashlib.sha512(seed).digest()
-    return _ed_encode_point(_ed_scalarmult(_ED_BASE, _ed_scalar_from_digest(digest)))
+def is_small_order_public_key(public_key):
+    """True for a malformed or small-order public key.
 
-
-def ed25519_sign(message, seed):
-    if len(seed) != ED25519_SEED_SIZE:
-        raise ValueError("Ed25519 seed must be 32 bytes")
-    digest = hashlib.sha512(seed).digest()
-    scalar = _ed_scalar_from_digest(digest)
-    public_key = _ed_encode_point(_ed_scalarmult(_ED_BASE, scalar))
-    r = _ed_hint(digest[32:64] + message)
-    encoded_r = _ed_encode_point(_ed_scalarmult(_ED_BASE, r))
-    k = _ed_hint(encoded_r + public_key + message)
-    s = (r + k * scalar) % _ED_L
-    return encoded_r + s.to_bytes(32, "little")
+    The release keys are pinned constants today, but a configurable key must
+    never be a small-order point: signatures under such a key are forgeable.
+    """
+    if len(public_key) != ED25519_PUBLIC_KEY_SIZE:
+        return True
+    try:
+        point = _ed_decode_point(public_key)
+    except ValueError:
+        return True
+    return _ed_point_eq(_ed_scalarmult(point, 8), _ED_IDENTITY)
 
 
 def ed25519_verify(signature, message, public_key):

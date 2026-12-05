@@ -61,6 +61,111 @@ def is_valid_app_id(value):
     return text == "" or text.isdigit()
 
 
+def rich_activity_errors(rich_activity):
+    """Return human-readable problems with a rich_activity config object."""
+    if not isinstance(rich_activity, dict):
+        return ["rich_activity must be a JSON object"]
+    errors = []
+    text_limit = 128
+    for key, value in rich_activity.items():
+        if not isinstance(key, str) or not key:
+            errors.append("rich_activity keys must be non-empty strings")
+            continue
+        if key in RESERVED_ACTIVITY_FIELDS:
+            errors.append(f"rich_activity.{key} is reserved and is ignored")
+            continue
+        if key in ("state", "details"):
+            if not isinstance(value, str):
+                errors.append(f"rich_activity.{key} must be a string")
+            elif len(value) > text_limit:
+                errors.append(
+                    f"rich_activity.{key} must be at most {text_limit} characters"
+                )
+        elif key == "assets":
+            if not isinstance(value, dict):
+                errors.append("rich_activity.assets must be an object")
+                continue
+            for asset_key, asset in value.items():
+                if asset_key not in (
+                    "large_image", "large_text", "small_image", "small_text",
+                ):
+                    errors.append(
+                        f"rich_activity.assets.{asset_key} is not supported"
+                    )
+                elif not isinstance(asset, str):
+                    errors.append(
+                        f"rich_activity.assets.{asset_key} must be a string"
+                    )
+                elif len(asset) > text_limit:
+                    errors.append(
+                        f"rich_activity.assets.{asset_key} must be at most "
+                        f"{text_limit} characters"
+                    )
+        elif key == "party":
+            if not isinstance(value, dict):
+                errors.append("rich_activity.party must be an object")
+                continue
+            party_id = value.get("id")
+            if party_id is not None and (
+                not isinstance(party_id, str) or len(party_id) > text_limit
+            ):
+                errors.append(
+                    "rich_activity.party.id must be a string of at most "
+                    f"{text_limit} characters"
+                )
+            size = value.get("size")
+            if size is not None:
+                valid_size = (
+                    isinstance(size, (list, tuple))
+                    and len(size) == 2
+                    and all(
+                        isinstance(part, int)
+                        and not isinstance(part, bool)
+                        and part >= 0
+                        for part in size
+                    )
+                )
+                if not valid_size:
+                    errors.append(
+                        "rich_activity.party.size must be [current, max] "
+                        "non-negative integers"
+                    )
+                elif size[1] < size[0]:
+                    errors.append(
+                        "rich_activity.party.size max must be >= current"
+                    )
+        elif key == "buttons":
+            if not isinstance(value, (list, tuple)):
+                errors.append("rich_activity.buttons must be a list")
+                continue
+            if len(value) > 2:
+                errors.append("rich_activity.buttons supports at most 2 entries")
+            for index, button in enumerate(value):
+                if not isinstance(button, dict):
+                    errors.append(
+                        f"rich_activity.buttons[{index}] must be an object"
+                    )
+                    continue
+                label = button.get("label")
+                url = button.get("url")
+                if not isinstance(label, str) or not label or len(label) > 32:
+                    errors.append(
+                        f"rich_activity.buttons[{index}].label must be a "
+                        "non-empty string of at most 32 characters"
+                    )
+                if not isinstance(url, str) or not url.startswith(
+                    ("http://", "https://")
+                ):
+                    errors.append(
+                        f"rich_activity.buttons[{index}].url must be an "
+                        "http(s) URL"
+                    )
+        elif key == "instance":
+            if not isinstance(value, bool):
+                errors.append("rich_activity.instance must be true or false")
+    return errors
+
+
 def migrate_config(cfg, from_version, to_version):
     # Stub for future renames/removals: today it only explains what happened.
     # New settings already merged from DEFAULT_CONFIG; nothing else to rewrite.
@@ -187,6 +292,16 @@ def load_config():
     if not isinstance(cfg.get("rich_activity"), dict):
         log("invalid rich_activity; ignoring it", "warning")
         cfg["rich_activity"] = {}
+        cfg["_rich_activity_invalid"] = True
+    else:
+        rich_errors = rich_activity_errors(cfg["rich_activity"])
+        if rich_errors:
+            cfg["_rich_activity_invalid"] = True
+            for rich_error in rich_errors:
+                log(rich_error, "warning")
+            # Do not send fields that already failed validation; the flag keeps
+            # --validate-config from treating this as a valid config.
+            cfg["rich_activity"] = {}
 
     log_level = str(cfg.get("log_level", "info")).lower()
     if log_level not in LOG_LEVELS:
@@ -218,7 +333,12 @@ def load_config():
 
     raw_blocklist = cfg.get("blocklist", [])
     if isinstance(raw_blocklist, (list, tuple, set)):
-        cfg["blocklist"] = {str(x).lower() for x in raw_blocklist if str(x)}
+        # Defaults are additive: a config written by an older release must not
+        # keep newly added service executables out of the blocklist.
+        user_blocklist = {
+            str(x).strip().lower() for x in raw_blocklist if str(x).strip()
+        }
+        cfg["blocklist"] = set(DEFAULT_BLOCKLIST) | user_blocklist
     else:
         log("invalid blocklist; using defaults", "warning")
         cfg["blocklist"] = set(DEFAULT_BLOCKLIST)
@@ -295,7 +415,11 @@ def ensure_config(cfg):
     if not os.path.exists(CONFIG_PATH):
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
+            # Write only the format version. A full dump would freeze today's
+            # defaults (including the blocklist) into the user's config, so
+            # later releases could never deliver new defaults.
             with open(CONFIG_PATH, "w") as f:
-                json.dump(DEFAULT_CONFIG, f, indent=2)
+                json.dump({"config_version": CONFIG_VERSION}, f, indent=2)
+                f.write("\n")
         except Exception as e:
             log(f"could not write default config ({e})", "warning")

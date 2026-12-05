@@ -94,7 +94,7 @@ class SignerRoundTripTests(unittest.TestCase):
             lines = output.read_text().splitlines()
             self.assertTrue(lines[0].startswith("untrusted comment:"))
             signature = base64.b64decode(lines[1], validate=True)
-            public = SIGNER.ed25519.ed25519_public_key(SEED)
+            public = SIGNER.ed25519_public_key(SEED)
             self.assertTrue(
                 SIGNER.ed25519.ed25519_verify(signature, body, public)
             )

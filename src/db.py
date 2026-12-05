@@ -1,6 +1,8 @@
 # hydra-rpc source module: db (bundled into ./hydra-rpc by build.py)
 def download_db(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "hydra-rpc/1.0"})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"hydra-rpc/{SCRIPT_VERSION}"}
+    )
     with urllib.request.urlopen(req, timeout=60) as r:
         payload = r.read(MAX_DB_BYTES + 1)
     if len(payload) > MAX_DB_BYTES:
@@ -65,22 +67,107 @@ def format_age(seconds):
     return f"{hours // 24}d"
 
 
+def normalise_exe_path(name):
+    """Normalise a Windows executable path for case-insensitive suffix matching."""
+    path = str(name).replace("\\", "/").strip().lstrip(">").strip().casefold()
+    return re.sub(r"/+", "/", path)
+
+
 def build_index(db):
+    """Map executable basenames to every win32 game that claims them.
+
+    Discord's database contains many duplicate basenames (hundreds of games
+    ship ``game.exe``). Keeping only the first entry silently reported the
+    wrong game, so store a list and resolve it with the process path later.
+    """
     index = {}
     for game in db:
         gid = str(game.get("id", ""))
-        gname = game.get("name", "Unknown Game")
+        gname = str(game.get("name", "Unknown Game"))
         for exe in game.get("executables", []):
             if exe.get("is_launcher"):
+                continue
+            # Native macOS/Linux entries never describe a Wine process.
+            if exe.get("os") != "win32":
                 continue
             name = exe.get("name", "")
             if not name:
                 continue
-            name = name.replace("\\", "/").lstrip(">").strip()
-            base = name.rsplit("/", 1)[-1].lower()
-            if base and base not in index:
-                index[base] = (gid, gname)
+            path = normalise_exe_path(name)
+            base = path.rsplit("/", 1)[-1]
+            if not base:
+                continue
+            entry = {"path": path, "id": gid, "name": gname}
+            entries = index.setdefault(base, [])
+            if entry not in entries:
+                entries.append(entry)
+    for entries in index.values():
+        entries.sort(key=lambda entry: (entry["path"], entry["id"], entry["name"]))
     return index
+
+
+def index_candidates(index, exe):
+    """Return candidate mappings for a basename.
+
+    The tuple form is accepted for compatibility with hand-built indexes in
+    tests and callers; build_index() always produces lists of dicts.
+    """
+    value = index.get(exe)
+    if not value:
+        return []
+    if isinstance(value, tuple) and len(value) == 2:
+        return [{"path": "", "id": str(value[0]), "name": value[1]}]
+    if isinstance(value, dict):
+        return [value]
+    return list(value)
+
+
+def _path_suffix_score(scanned, candidate):
+    """Number of matching trailing path components, or 0 for a mismatch."""
+    scanned_parts = [part for part in normalise_exe_path(scanned).split("/") if part]
+    candidate_parts = [part for part in normalise_exe_path(candidate).split("/") if part]
+    if not scanned_parts or not candidate_parts:
+        return 0
+    if scanned_parts[-1] != candidate_parts[-1]:
+        return 0
+    score = 0
+    for left, right in zip(reversed(scanned_parts), reversed(candidate_parts)):
+        if left != right:
+            break
+        score += 1
+    return score
+
+
+def lookup_game(index, exe, path=None):
+    """Resolve a basename to (app_id, game_name), or None when ambiguous.
+
+    A basename shared by several games is disambiguated by the longest matching
+    path suffix. If no candidate has a unique suffix, refusing the match is
+    safer than reporting a random first entry.
+    """
+    candidates = index_candidates(index, exe)
+    if not candidates:
+        return None
+    games = {(candidate["id"], candidate["name"]) for candidate in candidates}
+    if len(games) == 1:
+        return next(iter(games))
+    if not path:
+        return None
+    best = None
+    best_score = 0
+    tied = False
+    for candidate in candidates:
+        score = _path_suffix_score(path, candidate.get("path", ""))
+        if score > best_score:
+            best = candidate
+            best_score = score
+            tied = False
+        elif score == best_score and score > 0:
+            if (candidate["id"], candidate["name"]) != (best["id"], best["name"]):
+                tied = True
+    if best is not None and not tied and best_score > 0:
+        return (best["id"], best["name"])
+    return None
 
 
 def load_db(cfg):
@@ -165,13 +252,25 @@ def refresh_db_index(cfg, index):
     return refreshed
 
 
-def db_refresh_interval(cfg, stale_fallback=False):
+def db_refresh_interval(cfg, stale_fallback=False, empty=False, failures=0):
     """Seconds until the next periodic database refresh.
 
     db_ttl_seconds controls cache freshness; the floor keeps a TTL of zero
     from downloading the multi-megabyte database on every poll. A stale
-    fallback retries hourly instead of waiting for the full TTL.
+    fallback retries hourly instead of waiting for the full TTL. An empty
+    index (no cache and no successful download) retries quickly with bounded
+    exponential backoff so a first run can recover while offline.
     """
+    if empty:
+        try:
+            failures = max(1, int(failures))
+        except (TypeError, ValueError):
+            failures = 1
+        exponent = min(failures - 1, 16)
+        return min(
+            DB_EMPTY_RETRY_MAX_SECONDS,
+            DB_EMPTY_RETRY_INITIAL_SECONDS * (2 ** exponent),
+        )
     try:
         ttl = int(cfg.get("db_ttl_seconds", 0))
     except (TypeError, ValueError):
@@ -188,16 +287,21 @@ MAX_SESSION_ENTRIES = 256
 
 def prune_sessions(sessions, now_ms=None):
     # Drop malformed or ancient entries and cap the total count so the cache
-    # file stays small even across crashes. Keeps the newest entries.
+    # file stays small even across crashes. Keeps the newest entries. Records
+    # without a boot id predate the collision fix and cannot be matched safely.
     if now_ms is None:
         now_ms = int(time.time() * 1000)
     valid = {}
     for exe, record in sessions.items():
+        if not isinstance(record, dict):
+            continue
         try:
             start_ms = int(record["start_ms"])
             int(record["pid"])
             int(record["start_tick"])
         except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not isinstance(record.get("boot_id"), str):
             continue
         if 0 < start_ms <= now_ms and now_ms - start_ms <= STALE_SESSION_MAX_AGE_MS:
             valid[exe] = record

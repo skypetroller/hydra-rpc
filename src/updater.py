@@ -58,7 +58,9 @@ def version_from_checksum_body(body):
 
 
 def fetch_update_meta(url, label):
-    req = urllib.request.Request(url, headers={"User-Agent": "hydra-rpc-updater/1.0"})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"hydra-rpc-updater/{SCRIPT_VERSION}"}
+    )
     try:
         with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT) as response:
             return read_limited(response, MAX_UPDATE_META_BYTES, label)
@@ -119,13 +121,20 @@ def verify_update_signature(checksum_body, signature):
             public_key = bytes.fromhex(key_hex)
         except ValueError:
             continue
+        if is_small_order_public_key(public_key):
+            # Never let a future configurable/pinned key accept universal
+            # forgeries; the current release key is not small-order.
+            log("ignoring small-order update public key", "error")
+            continue
         if ed25519_verify(signature, checksum_body, public_key):
             return True
     return False
 
 
 def _fetch_update_source_once():
-    req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "hydra-rpc-updater/1.0"})
+    req = urllib.request.Request(
+        UPDATE_URL, headers={"User-Agent": f"hydra-rpc-updater/{SCRIPT_VERSION}"}
+    )
     with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT) as response:
         source = read_limited(response, MAX_UPDATE_BYTES, "update source")
     checksum_body = fetch_update_checksum_body()
@@ -194,7 +203,7 @@ def fetch_update_source():
         except ValueError as e:
             last_error = e
             message = str(e)
-            # A release can land on the raw CDN with the script and metadata
+            # A release asset can land on the CDN with the script and metadata
             # briefly out of sync. Retry verification failures once so a
             # reader does not see a spurious failure during that window.
             transient = (

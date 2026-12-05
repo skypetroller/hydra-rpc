@@ -12,6 +12,13 @@ SCRIPT = Path(__file__).parents[1] / "hydra-rpc"
 NAMESPACE = {"__name__": "hydra_rpc_test_ed25519"}
 exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), NAMESPACE)
 
+SIGNING_SCRIPT = Path(__file__).parents[1] / "scripts" / "ed25519_sign.py"
+SIGNING = {
+    "__name__": "hydra_rpc_test_ed25519_signing",
+    "__file__": str(SIGNING_SCRIPT),
+}
+exec(compile(SIGNING_SCRIPT.read_text(), str(SIGNING_SCRIPT), "exec"), SIGNING)
+
 L = 2**252 + 27742317777372353535851937790883648493
 
 # (seed, public key, message, signature) from RFC 8032 section 7.1.
@@ -41,14 +48,21 @@ VECTORS = [
 
 
 class Ed25519VectorTests(unittest.TestCase):
+    def test_signing_helpers_are_not_shipped(self):
+        bundle = SCRIPT.read_text()
+        self.assertNotIn("ed25519_sign", bundle)
+        self.assertNotIn("ed25519_public_key", bundle)
+        self.assertNotIn("ed25519_sign", NAMESPACE)
+        self.assertNotIn("ed25519_public_key", NAMESPACE)
+
     def test_rfc8032_vectors(self):
         for seed_hex, public_hex, message_hex, signature_hex in VECTORS:
             seed = bytes.fromhex(seed_hex)
             message = bytes.fromhex(message_hex)
             with self.subTest(seed=seed_hex[:8]):
-                public = NAMESPACE["ed25519_public_key"](seed)
+                public = SIGNING["ed25519_public_key"](seed)
                 self.assertEqual(public.hex(), public_hex)
-                signature = NAMESPACE["ed25519_sign"](message, seed)
+                signature = SIGNING["ed25519_sign"](message, seed)
                 self.assertEqual(signature.hex(), signature_hex)
                 self.assertTrue(NAMESPACE["ed25519_verify"](
                     signature, message, bytes.fromhex(public_hex)))
@@ -56,28 +70,28 @@ class Ed25519VectorTests(unittest.TestCase):
     def test_tampered_signature_rejected(self):
         seed = bytes.fromhex(VECTORS[0][0])
         message = b"hydra-rpc"
-        signature = bytearray(NAMESPACE["ed25519_sign"](message, seed))
-        public = NAMESPACE["ed25519_public_key"](seed)
+        signature = bytearray(SIGNING["ed25519_sign"](message, seed))
+        public = SIGNING["ed25519_public_key"](seed)
         signature[0] ^= 1
         self.assertFalse(NAMESPACE["ed25519_verify"](bytes(signature), message, public))
 
     def test_tampered_message_rejected(self):
         seed = bytes.fromhex(VECTORS[0][0])
-        signature = NAMESPACE["ed25519_sign"](b"hydra-rpc", seed)
-        public = NAMESPACE["ed25519_public_key"](seed)
+        signature = SIGNING["ed25519_sign"](b"hydra-rpc", seed)
+        public = SIGNING["ed25519_public_key"](seed)
         self.assertFalse(NAMESPACE["ed25519_verify"](signature, b"hydra-rpc!", public))
 
     def test_wrong_key_rejected(self):
         seed = bytes.fromhex(VECTORS[0][0])
         other = bytes.fromhex(VECTORS[1][0])
-        signature = NAMESPACE["ed25519_sign"](b"hydra-rpc", seed)
+        signature = SIGNING["ed25519_sign"](b"hydra-rpc", seed)
         self.assertFalse(NAMESPACE["ed25519_verify"](
-            signature, b"hydra-rpc", NAMESPACE["ed25519_public_key"](other)))
+            signature, b"hydra-rpc", SIGNING["ed25519_public_key"](other)))
 
     def test_wrong_lengths_rejected(self):
         seed = bytes.fromhex(VECTORS[0][0])
-        public = NAMESPACE["ed25519_public_key"](seed)
-        signature = NAMESPACE["ed25519_sign"](b"", seed)
+        public = SIGNING["ed25519_public_key"](seed)
+        signature = SIGNING["ed25519_sign"](b"", seed)
         self.assertFalse(NAMESPACE["ed25519_verify"](signature[:-1], b"", public))
         self.assertFalse(NAMESPACE["ed25519_verify"](signature + b"\x00", b"", public))
         self.assertFalse(NAMESPACE["ed25519_verify"](signature, b"", public[:-1]))
@@ -86,15 +100,25 @@ class Ed25519VectorTests(unittest.TestCase):
         # S + L is the classic malleability: same curve equation, must be refused.
         seed = bytes.fromhex(VECTORS[1][0])
         message = bytes.fromhex(VECTORS[1][2])
-        signature = NAMESPACE["ed25519_sign"](message, seed)
+        signature = SIGNING["ed25519_sign"](message, seed)
         malleable = signature[:32] + (
             int.from_bytes(signature[32:], "little") + L).to_bytes(32, "little")
         self.assertFalse(NAMESPACE["ed25519_verify"](
             malleable, message, bytes.fromhex(VECTORS[1][1])))
 
+    def test_small_order_public_key_detected(self):
+        identity = (1).to_bytes(32, "little")
+        self.assertTrue(
+            NAMESPACE["is_small_order_public_key"](identity)
+        )
+        base = NAMESPACE["_ed_encode_point"](NAMESPACE["_ED_BASE"])
+        self.assertFalse(
+            NAMESPACE["is_small_order_public_key"](base)
+        )
+
     def test_invalid_point_rejected(self):
         seed = bytes.fromhex(VECTORS[0][0])
-        signature = NAMESPACE["ed25519_sign"](b"", seed)
+        signature = SIGNING["ed25519_sign"](b"", seed)
         # y = 2**255 - 1 is >= p, i.e. not a canonical field element; decoding
         # must fail (and verification must return False, not raise).
         non_canonical = (2**255 - 1).to_bytes(32, "little")

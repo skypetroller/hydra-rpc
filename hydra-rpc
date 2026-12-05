@@ -36,7 +36,12 @@ SESSION_CACHE = os.path.join(CACHE_DIR, "sessions.json")
 LOCK_PATH = os.path.join(CACHE_DIR, "instance.lock")
 
 DB_URL = "https://discord.com/api/v9/applications/detectable"
-UPDATE_URL = "https://raw.githubusercontent.com/skypetroller/hydra-rpc/main/hydra-rpc"
+# Fetch the latest signed release assets, not the mutable main branch. The
+# release workflow uploads all three files together, so the updater never sees
+# a script and its checksum/signature from different commits.
+UPDATE_URL = (
+    "https://github.com/skypetroller/hydra-rpc/releases/latest/download/hydra-rpc"
+)
 UPDATE_SHA_URL = UPDATE_URL + ".sha256"
 UPDATE_SIG_URL = UPDATE_SHA_URL + ".sig"
 # Ed25519 public keys trusted to sign hydra-rpc.sha256.sig (hex). The updater
@@ -47,7 +52,7 @@ UPDATE_PUBLIC_KEYS = (
     "0b7a4375377afe532cad965d6cee8d4e7e51bd6b93a8b7780d8ce69b254bf1b0",
 )
 CONFIG_VERSION = 1
-SCRIPT_VERSION = "1.2.4"
+SCRIPT_VERSION = "1.2.5"
 UPDATE_TIMEOUT = 30
 UPDATE_ATTEMPTS = 2
 UPDATE_RETRY_DELAY = 1
@@ -59,6 +64,10 @@ MAX_DB_BYTES = 64 << 20
 # Long-running watchers refresh the game database in the background-ish loop;
 # keep the floor high enough that db_ttl_seconds=0 cannot hammer the endpoint.
 DB_REFRESH_MIN_SECONDS = 3600
+# With no usable database at all (first run offline, or an unusable cache),
+# retry quickly with exponential backoff instead of waiting a full TTL.
+DB_EMPTY_RETRY_INITIAL_SECONDS = 60
+DB_EMPTY_RETRY_MAX_SECONDS = 3600
 SOCKET_CONNECT_TIMEOUT = 1
 HANDSHAKE_READ_TIMEOUT = 1
 ACTIVITY_ACK_TIMEOUT = 0.5
@@ -330,24 +339,19 @@ def _ed_scalar_from_digest(digest):
     return 2**254 + sum(2**i * _ed_bit(digest, i) for i in range(3, 254))
 
 
-def ed25519_public_key(seed):
-    if len(seed) != ED25519_SEED_SIZE:
-        raise ValueError("Ed25519 seed must be 32 bytes")
-    digest = hashlib.sha512(seed).digest()
-    return _ed_encode_point(_ed_scalarmult(_ED_BASE, _ed_scalar_from_digest(digest)))
+def is_small_order_public_key(public_key):
+    """True for a malformed or small-order public key.
 
-
-def ed25519_sign(message, seed):
-    if len(seed) != ED25519_SEED_SIZE:
-        raise ValueError("Ed25519 seed must be 32 bytes")
-    digest = hashlib.sha512(seed).digest()
-    scalar = _ed_scalar_from_digest(digest)
-    public_key = _ed_encode_point(_ed_scalarmult(_ED_BASE, scalar))
-    r = _ed_hint(digest[32:64] + message)
-    encoded_r = _ed_encode_point(_ed_scalarmult(_ED_BASE, r))
-    k = _ed_hint(encoded_r + public_key + message)
-    s = (r + k * scalar) % _ED_L
-    return encoded_r + s.to_bytes(32, "little")
+    The release keys are pinned constants today, but a configurable key must
+    never be a small-order point: signatures under such a key are forgeable.
+    """
+    if len(public_key) != ED25519_PUBLIC_KEY_SIZE:
+        return True
+    try:
+        point = _ed_decode_point(public_key)
+    except ValueError:
+        return True
+    return _ed_point_eq(_ed_scalarmult(point, 8), _ED_IDENTITY)
 
 
 def ed25519_verify(signature, message, public_key):
@@ -425,6 +429,111 @@ def is_valid_app_id(value):
         return False
     text = value.strip()
     return text == "" or text.isdigit()
+
+
+def rich_activity_errors(rich_activity):
+    """Return human-readable problems with a rich_activity config object."""
+    if not isinstance(rich_activity, dict):
+        return ["rich_activity must be a JSON object"]
+    errors = []
+    text_limit = 128
+    for key, value in rich_activity.items():
+        if not isinstance(key, str) or not key:
+            errors.append("rich_activity keys must be non-empty strings")
+            continue
+        if key in RESERVED_ACTIVITY_FIELDS:
+            errors.append(f"rich_activity.{key} is reserved and is ignored")
+            continue
+        if key in ("state", "details"):
+            if not isinstance(value, str):
+                errors.append(f"rich_activity.{key} must be a string")
+            elif len(value) > text_limit:
+                errors.append(
+                    f"rich_activity.{key} must be at most {text_limit} characters"
+                )
+        elif key == "assets":
+            if not isinstance(value, dict):
+                errors.append("rich_activity.assets must be an object")
+                continue
+            for asset_key, asset in value.items():
+                if asset_key not in (
+                    "large_image", "large_text", "small_image", "small_text",
+                ):
+                    errors.append(
+                        f"rich_activity.assets.{asset_key} is not supported"
+                    )
+                elif not isinstance(asset, str):
+                    errors.append(
+                        f"rich_activity.assets.{asset_key} must be a string"
+                    )
+                elif len(asset) > text_limit:
+                    errors.append(
+                        f"rich_activity.assets.{asset_key} must be at most "
+                        f"{text_limit} characters"
+                    )
+        elif key == "party":
+            if not isinstance(value, dict):
+                errors.append("rich_activity.party must be an object")
+                continue
+            party_id = value.get("id")
+            if party_id is not None and (
+                not isinstance(party_id, str) or len(party_id) > text_limit
+            ):
+                errors.append(
+                    "rich_activity.party.id must be a string of at most "
+                    f"{text_limit} characters"
+                )
+            size = value.get("size")
+            if size is not None:
+                valid_size = (
+                    isinstance(size, (list, tuple))
+                    and len(size) == 2
+                    and all(
+                        isinstance(part, int)
+                        and not isinstance(part, bool)
+                        and part >= 0
+                        for part in size
+                    )
+                )
+                if not valid_size:
+                    errors.append(
+                        "rich_activity.party.size must be [current, max] "
+                        "non-negative integers"
+                    )
+                elif size[1] < size[0]:
+                    errors.append(
+                        "rich_activity.party.size max must be >= current"
+                    )
+        elif key == "buttons":
+            if not isinstance(value, (list, tuple)):
+                errors.append("rich_activity.buttons must be a list")
+                continue
+            if len(value) > 2:
+                errors.append("rich_activity.buttons supports at most 2 entries")
+            for index, button in enumerate(value):
+                if not isinstance(button, dict):
+                    errors.append(
+                        f"rich_activity.buttons[{index}] must be an object"
+                    )
+                    continue
+                label = button.get("label")
+                url = button.get("url")
+                if not isinstance(label, str) or not label or len(label) > 32:
+                    errors.append(
+                        f"rich_activity.buttons[{index}].label must be a "
+                        "non-empty string of at most 32 characters"
+                    )
+                if not isinstance(url, str) or not url.startswith(
+                    ("http://", "https://")
+                ):
+                    errors.append(
+                        f"rich_activity.buttons[{index}].url must be an "
+                        "http(s) URL"
+                    )
+        elif key == "instance":
+            if not isinstance(value, bool):
+                errors.append("rich_activity.instance must be true or false")
+    return errors
 
 
 def migrate_config(cfg, from_version, to_version):
@@ -553,6 +662,16 @@ def load_config():
     if not isinstance(cfg.get("rich_activity"), dict):
         log("invalid rich_activity; ignoring it", "warning")
         cfg["rich_activity"] = {}
+        cfg["_rich_activity_invalid"] = True
+    else:
+        rich_errors = rich_activity_errors(cfg["rich_activity"])
+        if rich_errors:
+            cfg["_rich_activity_invalid"] = True
+            for rich_error in rich_errors:
+                log(rich_error, "warning")
+            # Do not send fields that already failed validation; the flag keeps
+            # --validate-config from treating this as a valid config.
+            cfg["rich_activity"] = {}
 
     log_level = str(cfg.get("log_level", "info")).lower()
     if log_level not in LOG_LEVELS:
@@ -584,7 +703,12 @@ def load_config():
 
     raw_blocklist = cfg.get("blocklist", [])
     if isinstance(raw_blocklist, (list, tuple, set)):
-        cfg["blocklist"] = {str(x).lower() for x in raw_blocklist if str(x)}
+        # Defaults are additive: a config written by an older release must not
+        # keep newly added service executables out of the blocklist.
+        user_blocklist = {
+            str(x).strip().lower() for x in raw_blocklist if str(x).strip()
+        }
+        cfg["blocklist"] = set(DEFAULT_BLOCKLIST) | user_blocklist
     else:
         log("invalid blocklist; using defaults", "warning")
         cfg["blocklist"] = set(DEFAULT_BLOCKLIST)
@@ -661,14 +785,20 @@ def ensure_config(cfg):
     if not os.path.exists(CONFIG_PATH):
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
+            # Write only the format version. A full dump would freeze today's
+            # defaults (including the blocklist) into the user's config, so
+            # later releases could never deliver new defaults.
             with open(CONFIG_PATH, "w") as f:
-                json.dump(DEFAULT_CONFIG, f, indent=2)
+                json.dump({"config_version": CONFIG_VERSION}, f, indent=2)
+                f.write("\n")
         except Exception as e:
             log(f"could not write default config ({e})", "warning")
 
 
 def download_db(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "hydra-rpc/1.0"})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"hydra-rpc/{SCRIPT_VERSION}"}
+    )
     with urllib.request.urlopen(req, timeout=60) as r:
         payload = r.read(MAX_DB_BYTES + 1)
     if len(payload) > MAX_DB_BYTES:
@@ -733,22 +863,107 @@ def format_age(seconds):
     return f"{hours // 24}d"
 
 
+def normalise_exe_path(name):
+    """Normalise a Windows executable path for case-insensitive suffix matching."""
+    path = str(name).replace("\\", "/").strip().lstrip(">").strip().casefold()
+    return re.sub(r"/+", "/", path)
+
+
 def build_index(db):
+    """Map executable basenames to every win32 game that claims them.
+
+    Discord's database contains many duplicate basenames (hundreds of games
+    ship ``game.exe``). Keeping only the first entry silently reported the
+    wrong game, so store a list and resolve it with the process path later.
+    """
     index = {}
     for game in db:
         gid = str(game.get("id", ""))
-        gname = game.get("name", "Unknown Game")
+        gname = str(game.get("name", "Unknown Game"))
         for exe in game.get("executables", []):
             if exe.get("is_launcher"):
+                continue
+            # Native macOS/Linux entries never describe a Wine process.
+            if exe.get("os") != "win32":
                 continue
             name = exe.get("name", "")
             if not name:
                 continue
-            name = name.replace("\\", "/").lstrip(">").strip()
-            base = name.rsplit("/", 1)[-1].lower()
-            if base and base not in index:
-                index[base] = (gid, gname)
+            path = normalise_exe_path(name)
+            base = path.rsplit("/", 1)[-1]
+            if not base:
+                continue
+            entry = {"path": path, "id": gid, "name": gname}
+            entries = index.setdefault(base, [])
+            if entry not in entries:
+                entries.append(entry)
+    for entries in index.values():
+        entries.sort(key=lambda entry: (entry["path"], entry["id"], entry["name"]))
     return index
+
+
+def index_candidates(index, exe):
+    """Return candidate mappings for a basename.
+
+    The tuple form is accepted for compatibility with hand-built indexes in
+    tests and callers; build_index() always produces lists of dicts.
+    """
+    value = index.get(exe)
+    if not value:
+        return []
+    if isinstance(value, tuple) and len(value) == 2:
+        return [{"path": "", "id": str(value[0]), "name": value[1]}]
+    if isinstance(value, dict):
+        return [value]
+    return list(value)
+
+
+def _path_suffix_score(scanned, candidate):
+    """Number of matching trailing path components, or 0 for a mismatch."""
+    scanned_parts = [part for part in normalise_exe_path(scanned).split("/") if part]
+    candidate_parts = [part for part in normalise_exe_path(candidate).split("/") if part]
+    if not scanned_parts or not candidate_parts:
+        return 0
+    if scanned_parts[-1] != candidate_parts[-1]:
+        return 0
+    score = 0
+    for left, right in zip(reversed(scanned_parts), reversed(candidate_parts)):
+        if left != right:
+            break
+        score += 1
+    return score
+
+
+def lookup_game(index, exe, path=None):
+    """Resolve a basename to (app_id, game_name), or None when ambiguous.
+
+    A basename shared by several games is disambiguated by the longest matching
+    path suffix. If no candidate has a unique suffix, refusing the match is
+    safer than reporting a random first entry.
+    """
+    candidates = index_candidates(index, exe)
+    if not candidates:
+        return None
+    games = {(candidate["id"], candidate["name"]) for candidate in candidates}
+    if len(games) == 1:
+        return next(iter(games))
+    if not path:
+        return None
+    best = None
+    best_score = 0
+    tied = False
+    for candidate in candidates:
+        score = _path_suffix_score(path, candidate.get("path", ""))
+        if score > best_score:
+            best = candidate
+            best_score = score
+            tied = False
+        elif score == best_score and score > 0:
+            if (candidate["id"], candidate["name"]) != (best["id"], best["name"]):
+                tied = True
+    if best is not None and not tied and best_score > 0:
+        return (best["id"], best["name"])
+    return None
 
 
 def load_db(cfg):
@@ -833,13 +1048,25 @@ def refresh_db_index(cfg, index):
     return refreshed
 
 
-def db_refresh_interval(cfg, stale_fallback=False):
+def db_refresh_interval(cfg, stale_fallback=False, empty=False, failures=0):
     """Seconds until the next periodic database refresh.
 
     db_ttl_seconds controls cache freshness; the floor keeps a TTL of zero
     from downloading the multi-megabyte database on every poll. A stale
-    fallback retries hourly instead of waiting for the full TTL.
+    fallback retries hourly instead of waiting for the full TTL. An empty
+    index (no cache and no successful download) retries quickly with bounded
+    exponential backoff so a first run can recover while offline.
     """
+    if empty:
+        try:
+            failures = max(1, int(failures))
+        except (TypeError, ValueError):
+            failures = 1
+        exponent = min(failures - 1, 16)
+        return min(
+            DB_EMPTY_RETRY_MAX_SECONDS,
+            DB_EMPTY_RETRY_INITIAL_SECONDS * (2 ** exponent),
+        )
     try:
         ttl = int(cfg.get("db_ttl_seconds", 0))
     except (TypeError, ValueError):
@@ -856,16 +1083,21 @@ MAX_SESSION_ENTRIES = 256
 
 def prune_sessions(sessions, now_ms=None):
     # Drop malformed or ancient entries and cap the total count so the cache
-    # file stays small even across crashes. Keeps the newest entries.
+    # file stays small even across crashes. Keeps the newest entries. Records
+    # without a boot id predate the collision fix and cannot be matched safely.
     if now_ms is None:
         now_ms = int(time.time() * 1000)
     valid = {}
     for exe, record in sessions.items():
+        if not isinstance(record, dict):
+            continue
         try:
             start_ms = int(record["start_ms"])
             int(record["pid"])
             int(record["start_tick"])
         except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not isinstance(record.get("boot_id"), str):
             continue
         if 0 < start_ms <= now_ms and now_ms - start_ms <= STALE_SESSION_MAX_AGE_MS:
             valid[exe] = record
@@ -967,7 +1199,9 @@ def version_from_checksum_body(body):
 
 
 def fetch_update_meta(url, label):
-    req = urllib.request.Request(url, headers={"User-Agent": "hydra-rpc-updater/1.0"})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"hydra-rpc-updater/{SCRIPT_VERSION}"}
+    )
     try:
         with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT) as response:
             return read_limited(response, MAX_UPDATE_META_BYTES, label)
@@ -1028,13 +1262,20 @@ def verify_update_signature(checksum_body, signature):
             public_key = bytes.fromhex(key_hex)
         except ValueError:
             continue
+        if is_small_order_public_key(public_key):
+            # Never let a future configurable/pinned key accept universal
+            # forgeries; the current release key is not small-order.
+            log("ignoring small-order update public key", "error")
+            continue
         if ed25519_verify(signature, checksum_body, public_key):
             return True
     return False
 
 
 def _fetch_update_source_once():
-    req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "hydra-rpc-updater/1.0"})
+    req = urllib.request.Request(
+        UPDATE_URL, headers={"User-Agent": f"hydra-rpc-updater/{SCRIPT_VERSION}"}
+    )
     with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT) as response:
         source = read_limited(response, MAX_UPDATE_BYTES, "update source")
     checksum_body = fetch_update_checksum_body()
@@ -1103,7 +1344,7 @@ def fetch_update_source():
         except ValueError as e:
             last_error = e
             message = str(e)
-            # A release can land on the raw CDN with the script and metadata
+            # A release asset can land on the CDN with the script and metadata
             # briefly out of sync. Retry verification failures once so a
             # reader does not see a spurious failure during that window.
             transient = (
@@ -1238,6 +1479,29 @@ class RPCClient:
             s.close()
             raise
 
+    def _read_frame(self, timeout):
+        """Read one frame, answering server PINGs, or return None on timeout."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            frame = read_frame(self.sock, remaining)
+            if frame is None:
+                return None
+            msg_type, payload = frame
+            if msg_type == IPC_PING:
+                try:
+                    self.sock.sendall(
+                        encode_frame(
+                            IPC_PONG, payload if payload is not None else {}
+                        )
+                    )
+                except OSError:
+                    return None
+                continue
+            return frame
+
     def candidate_paths(self):
         if self.socket_path:
             return [self.socket_path]
@@ -1282,30 +1546,67 @@ class RPCClient:
             self.path = self.socket_path or None
             raise last_error or OSError(f"no arRPC socket found under {self.base}")
         try:
-            self.sock.sendall(encode_frame(IPC_HANDSHAKE, {"v": 1, "client_id": client_id}))
-            read_frame(self.sock, HANDSHAKE_READ_TIMEOUT)  # drain READY
+            self.sock.sendall(
+                encode_frame(IPC_HANDSHAKE, {"v": 1, "client_id": client_id})
+            )
+            reply = self._read_frame(HANDSHAKE_READ_TIMEOUT)
+            if not reply:
+                raise ValueError("arRPC handshake timed out waiting for READY")
+            msg_type, payload = reply
+            if (
+                msg_type != IPC_FRAME
+                or not isinstance(payload, dict)
+                or payload.get("evt") != "READY"
+            ):
+                raise ValueError("arRPC handshake did not return a READY frame")
         except (OSError, ValueError):
             self.close()
             raise
         self.client_id = client_id
 
     def send(self, cmd, args):
+        if self.sock is None:
+            raise OSError("not connected to arRPC")
         self.nonce += 1
+        nonce = str(self.nonce)
         self.sock.sendall(
-            encode_frame(IPC_FRAME, {"cmd": cmd, "args": args, "nonce": str(self.nonce)})
+            encode_frame(IPC_FRAME, {"cmd": cmd, "args": args, "nonce": nonce})
         )
-        read_frame(self.sock, ACTIVITY_ACK_TIMEOUT)  # drain ack (content ignored)
+        reply = self._read_frame(ACTIVITY_ACK_TIMEOUT)
+        if reply is None:
+            raise ValueError(f"{cmd} ack timed out")
+        msg_type, payload = reply
+        if msg_type != IPC_FRAME or not isinstance(payload, dict):
+            raise ValueError(f"{cmd} ack was not a JSON frame")
+        if payload.get("cmd") not in (cmd, None):
+            raise ValueError(f"{cmd} ack was for {payload.get('cmd')!r}")
+        if payload.get("evt") == "ERROR":
+            data = payload.get("data")
+            if isinstance(data, dict):
+                detail = (
+                    f"{data.get('code', '?')}: "
+                    f"{data.get('message', 'unknown error')}"
+                )
+            else:
+                detail = str(data) if data is not None else "unknown error"
+            log(f"arRPC rejected {cmd}: {detail}", "warning")
+            raise ValueError(f"{cmd} rejected by arRPC: {detail}")
+        if str(payload.get("nonce", "")) != nonce:
+            raise ValueError(f"{cmd} ack nonce mismatch")
+        return payload
 
     def ping(self):
         # Cheap liveness probe: a few bytes round-trip instead of a full
         # activity resend. Returns True only on a matching PONG echo, False on
         # timeout/closed socket/oversized frame (ValueError), so the loop
         # treats protocol-level breakage as a dead connection and reconnects.
+        if self.sock is None:
+            return False
         try:
             self.nonce += 1
             payload = {"nonce": str(self.nonce)}
             self.sock.sendall(encode_frame(IPC_PING, payload))
-            reply = read_frame(self.sock, PING_PROBE_TIMEOUT)
+            reply = self._read_frame(PING_PROBE_TIMEOUT)
         except (OSError, ValueError):
             return False
         return bool(reply) and reply[0] == IPC_PONG and reply[1] == payload
@@ -1409,7 +1710,10 @@ def resolve_game(exe, info, overrides, index, cfg):
     if isinstance(info, dict) and info.get("kind") == "emulator":
         return resolve_emulator_game(exe, info, cfg)
 
-    app = overrides.get(exe) or index.get(exe)
+    app = overrides.get(exe)
+    if not app:
+        path = info.get("path") if isinstance(info, dict) else None
+        app = lookup_game(index, exe, path)
     if not app:
         return None
 
@@ -1467,6 +1771,22 @@ def emulator_override(exe, info, cfg):
     )
 
 
+def emulator_blocklist_keys(info):
+    """Names that can block an emulator: ROM title, profile id, display name."""
+    profile = info.get("emulator", "")
+    keys = {info["rom_name"].casefold()}
+    if profile:
+        keys.add(profile.casefold())
+        display_name = DEFAULT_EMULATOR_NAMES.get(profile)
+        if display_name:
+            keys.add(display_name.casefold())
+    return keys
+
+
+def emulator_is_blocked(info, cfg):
+    return bool(emulator_blocklist_keys(info) & cfg["blocklist_names"])
+
+
 def emulator_application_id(exe, info, cfg):
     override = emulator_override(exe, info, cfg)
     return (override or {}).get("id") or cfg["emulator_application_ids"].get(
@@ -1479,8 +1799,7 @@ def resolve_emulator_game(exe, info, cfg):
     if not app_id:
         return None
 
-    game_name_key = info["rom_name"].casefold()
-    if app_id in cfg["blocklist_ids"] or game_name_key in cfg["blocklist_names"]:
+    if app_id in cfg["blocklist_ids"] or emulator_is_blocked(info, cfg):
         return None
 
     if cfg["hydra_only"] and "hydra" not in info.get("sources", set()):
@@ -1617,6 +1936,13 @@ def validate_config(cfg, index):
     ok = True
     if not index:
         log("game database is empty; games will need overrides", "warning")
+    if cfg.get("_rich_activity_invalid"):
+        log("rich_activity is invalid; see the warnings above", "warning")
+        ok = False
+    else:
+        for rich_error in rich_activity_errors(cfg.get("rich_activity", {})):
+            log(rich_error, "warning")
+            ok = False
     for emulator in sorted(cfg.get("emulator_application_ids", {})):
         app_id = cfg["emulator_application_ids"][emulator]
         if cfg.get("emulators_enabled") and not app_id:
@@ -1682,12 +2008,17 @@ def describe_unmatched(exe, info, overrides, index, cfg):
                     + info["emulator"], "")
         if app_id in cfg["blocklist_ids"]:
             return ("blocklisted-app-id", app_id)
-        if info["rom_name"].casefold() in cfg["blocklist_names"]:
+        if emulator_is_blocked(info, cfg):
             return ("blocklisted-name", app_id)
         if cfg["hydra_only"] and "hydra" not in sources:
             return ("hydra-filtered: no Hydra marker", app_id)
         return ("unknown", app_id)
-    app = overrides.get(exe) or index.get(exe)
+    app = overrides.get(exe)
+    if not app:
+        path = info.get("path") if isinstance(info, dict) else None
+        app = lookup_game(index, exe, path)
+        if not app and index.get(exe):
+            return ("ambiguous executable basename: add an override", "")
     if not app:
         return ("unknown: not in database (add an override)", "")
     app_id, game_name = app
@@ -1926,19 +2257,44 @@ def get_process_start_tick(pid):
         return None
 
 
-def session_start(sessions, game, current_tick=None):
-    record = sessions.get(game["exe"])
+_BOOT_ID = None
+
+
+def get_boot_id():
+    """Kernel boot id, used to disambiguate PID/start-tick reuse across boots."""
+    global _BOOT_ID
+    if _BOOT_ID is None:
+        try:
+            with open("/proc/sys/kernel/random/boot_id", "r") as boot_file:
+                _BOOT_ID = boot_file.read().strip()
+        except OSError:
+            _BOOT_ID = ""
+    return _BOOT_ID
+
+
+def session_key(exe, pid, start_tick, boot=None):
+    if boot is None:
+        boot = get_boot_id()
+    return f"{boot}:{pid}:{start_tick}:{exe}"
+
+
+def session_start(sessions, game, current_tick=None, boot=None):
+    if boot is None:
+        boot = get_boot_id()
     now_ms = int(time.time() * 1000)
     if current_tick is None:
         current_tick = get_process_start_tick(game["pid"])
+    record = sessions.get(
+        session_key(game["exe"], game["pid"], current_tick, boot)
+    )
     if isinstance(record, dict):
         try:
             start_ms = int(record["start_ms"])
-            start_tick = int(record["start_tick"])
             if (
                 current_tick is not None
+                and record.get("boot_id") == boot
                 and int(record["pid"]) == game["pid"]
-                and start_tick == current_tick
+                and int(record["start_tick"]) == current_tick
                 and 0 < start_ms <= now_ms
             ):
                 return start_ms
@@ -2266,7 +2622,6 @@ def scan_processes(blocklist, hydra_markers=None, emulators_enabled=False, mark_
                         break
         if profile is None:
             continue
-        settings = EMULATOR_PROFILES[profile]
         if stats is not None:
             stats["emulator_candidates"] = stats.get("emulator_candidates", 0) + 1
         rom_path = extract_emulator_rom(profile, decoded)
@@ -2432,6 +2787,332 @@ def acquire_instance_lock(path=None):
     return True
 
 
+class Watcher:
+    """Owns the long-running scan/IPC loop and all of its mutable state."""
+
+    def __init__(self, cfg, index, args, base):
+        self.cfg = cfg
+        self.index = index
+        self.args = args
+        self.base = base
+        self.sessions = load_sessions()
+        self.states = {}
+        self.sessions_dirty = False
+        self.dry_signature = None
+        self.seen_unknown = set()
+        self.stop_requested = False
+        self.db_failures = 0 if index else 1
+        self.next_db_refresh = time.monotonic() + db_refresh_interval(
+            cfg,
+            stale_fallback=_DB_INFO.get("stale_fallback", False),
+            empty=not index,
+            failures=self.db_failures,
+        )
+        self.next_scan = 0.0
+
+    def request_stop(self, *_args):
+        # Signal handlers only flip this flag; run() performs cleanup at a
+        # safe point so a signal cannot interrupt an IPC write or cache save.
+        self.stop_requested = True
+
+    def install_signal_handlers(self):
+        signal.signal(signal.SIGTERM, self.request_stop)
+        signal.signal(signal.SIGINT, self.request_stop)
+
+    def sleep_until(self, deadline):
+        # PEP 475 restarts an interrupted sleep, so use short slices to notice
+        # a stop request promptly even with a long poll interval.
+        while not self.stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 0.5))
+
+    def refresh_database(self):
+        refreshed = refresh_db_index(self.cfg, self.index)
+        if refreshed is not None:
+            self.index = refreshed
+            self.db_failures = 0
+            log(
+                f"refreshed game database: {len(self.index)} executable "
+                f"mappings"
+            )
+        else:
+            if not self.index:
+                self.db_failures += 1
+            log(
+                "database refresh failed; keeping the current database",
+                "warning",
+            )
+        self.next_db_refresh = time.monotonic() + db_refresh_interval(
+            self.cfg,
+            stale_fallback=_DB_INFO.get("stale_fallback", False),
+            empty=not self.index,
+            failures=self.db_failures,
+        )
+
+    def log_unknown(self, exes):
+        for exe in sorted(exes):
+            if exe in self.seen_unknown:
+                continue
+            info = exes[exe]
+            if isinstance(info, dict) and info.get("kind") == "emulator":
+                configured = bool(emulator_application_id(exe, info, self.cfg))
+                message = (
+                    f"emulator '{info['emulator']}' detected '{info['rom_name']}' "
+                    f"but has no Discord application ID; configure "
+                    f"emulator_application_ids.{info['emulator']}"
+                )
+            else:
+                path = info.get("path") if isinstance(info, dict) else None
+                configured = bool(
+                    self.cfg["overrides"].get(exe)
+                    or lookup_game(self.index, exe, path)
+                )
+                message = (
+                    f"unrecognized executable '{exe}' "
+                    f"(add an override in {CONFIG_PATH})"
+                )
+            if not configured:
+                self.seen_unknown.add(exe)
+                log(message, "warning")
+
+    def report_dry_run(self, games, exes):
+        signature = tuple(
+            (game["exe"], game["display_name"]) for game in games
+        )
+        if signature == self.dry_signature:
+            return
+        if games:
+            for game in games:
+                sources = ""
+                info = exes.get(game["exe"], {})
+                if isinstance(info, dict) and info.get("sources"):
+                    sources = f" sources={','.join(sorted(info['sources']))}"
+                log(
+                    f"dry-run: detected game: {game['display_name']} "
+                    f"({game['exe']}) pid={game['pid']} "
+                    f"app_id={game['app_id']}{sources} (would report)"
+                )
+        else:
+            log("dry-run: no supported games detected")
+            for exe in sorted(exes):
+                reason, app_id = describe_unmatched(
+                    exe, exes[exe], self.cfg["overrides"], self.index, self.cfg
+                )
+                suffix = f" app_id={app_id}" if app_id else ""
+                log(f"dry-run: skipped '{exe}': {reason}{suffix}")
+        self.dry_signature = signature
+
+    def close_exited(self, selected):
+        for exe in list(self.states):
+            if exe in selected:
+                continue
+            state = self.states.pop(exe)
+            log(f"game exited: {state['display_name']}; clearing presence")
+            close_state(state)
+            if self.sessions.pop(state.get("session_key", ""), None) is not None:
+                self.sessions_dirty = True
+
+    def start_state(self, exe, game, current_tick):
+        boot = get_boot_id()
+        key = session_key(exe, game["pid"], current_tick, boot)
+        start_ms = session_start(self.sessions, game, current_tick, boot)
+        record = {
+            "start_ms": start_ms,
+            "pid": game["pid"],
+            "start_tick": current_tick,
+            "boot_id": boot,
+        }
+        previous_session = self.sessions.get(key)
+        self.sessions[key] = record
+        self.sessions_dirty |= previous_session != record
+        return {
+            **game,
+            "start_ms": start_ms,
+            "start_tick": current_tick,
+            "session_key": key,
+            "client": RPCClient(
+                self.base,
+                self.cfg.get("socket_path", ""),
+                self.cfg["max_socket_attempts"],
+            ),
+            "last_activity_sent": None,
+            "last_activity_payload": None,
+            "connection_failures": 0,
+            "next_connection_attempt": 0.0,
+        }
+
+    def update_presence(self, selected, exes):
+        self.close_exited(selected)
+        for exe, game in selected.items():
+            current_tick = get_process_start_tick(game["pid"])
+            state = self.states.get(exe)
+            if game_restarted(state, game, current_tick):
+                # The same executable relaunched between polls: do not keep
+                # the old session's elapsed time or presence payload.
+                log(
+                    f"game restarted: {state['display_name']} ({exe}); "
+                    f"resetting presence"
+                )
+                close_state(self.states.pop(exe))
+                self.sessions.pop(state.get("session_key", ""), None)
+                state = None
+            if state is None:
+                state = self.start_state(exe, game, current_tick)
+                self.states[exe] = state
+                log(
+                    f"detected game: {game['display_name']} ({exe}) "
+                    f"app_id={game['app_id']}"
+                )
+            else:
+                metadata_changed = any(
+                    state[key] != game[key]
+                    for key in ("app_id", "display_name", "activity")
+                )
+                state.update(game)
+                if metadata_changed:
+                    state["client"].close()
+                    state["last_activity_sent"] = None
+                    state["last_activity_payload"] = None
+                    state["connection_failures"] = 0
+                    state["next_connection_attempt"] = 0.0
+            self.send_activity(state)
+
+    def send_activity(self, state):
+        now = time.monotonic()
+        if state["client"].sock is None:
+            if now < state["next_connection_attempt"]:
+                return
+            try:
+                state["client"].connect(state["app_id"])
+            except (OSError, ValueError) as e:
+                state["connection_failures"] += 1
+                delay = retry_delay(state["connection_failures"])
+                state["next_connection_attempt"] = time.monotonic() + delay
+                target = (
+                    state["client"].path
+                    or f"{self.base}-0..{self.cfg['max_socket_attempts'] - 1}"
+                )
+                log(
+                    f"could not connect to arRPC at {target} ({e}); "
+                    f"retrying in {delay}s",
+                    "warning",
+                )
+                return
+            state["connection_failures"] = 0
+            state["next_connection_attempt"] = 0.0
+            state["last_activity_sent"] = None
+            state["last_activity_payload"] = None
+
+        now = time.monotonic()
+        if not activity_due(
+            state["last_activity_sent"],
+            now,
+            self.cfg["activity_refresh_seconds"],
+        ):
+            return
+        activity = dict(state["activity"])
+        activity["timestamps"] = {"start": state["start_ms"]}
+        if not should_send_activity(
+            state.get("last_activity_payload"),
+            activity,
+            self.cfg["refresh_unchanged_activities"],
+        ):
+            # Payload unchanged and periodic resends disabled: verify the
+            # connection with a tiny ping instead of a full activity resend.
+            if state["client"].ping():
+                state["last_activity_sent"] = now
+            else:
+                log("arRPC connection lost, will reconnect", "warning")
+                state["client"].close()
+                state["last_activity_payload"] = None
+                state["connection_failures"] += 1
+                delay = retry_delay(state["connection_failures"])
+                state["next_connection_attempt"] = time.monotonic() + delay
+            return
+        try:
+            state["client"].send(
+                "SET_ACTIVITY",
+                {"activity": activity, "pid": state["pid"]},
+            )
+            state["last_activity_sent"] = now
+            state["last_activity_payload"] = activity
+        except (OSError, ValueError):
+            log("arRPC connection lost, will reconnect", "warning")
+            state["client"].close()
+            state["connection_failures"] += 1
+            delay = retry_delay(state["connection_failures"])
+            state["next_connection_attempt"] = time.monotonic() + delay
+
+    def run(self):
+        # Deadline-based scheduling: scans that overrun (e.g. slow IPC) shift
+        # the next deadline instead of stacking sleeps.
+        while not self.stop_requested:
+            try:
+                now = time.monotonic()
+                if now < self.next_scan:
+                    self.sleep_until(self.next_scan)
+                    if self.stop_requested:
+                        break
+                if time.monotonic() >= self.next_db_refresh:
+                    self.refresh_database()
+                scan_start = time.monotonic()
+                stats = {}
+                exes = scan_processes(
+                    self.cfg["blocklist"],
+                    self.cfg["hydra_markers"],
+                    self.cfg["emulators_enabled"],
+                    self.cfg["hydra_only"],
+                    stats,
+                )
+                scan_ms = (time.monotonic() - scan_start) * 1000
+                if log_enabled("debug"):
+                    log(
+                        f"scan: {stats.get('processes', 0)} procs, "
+                        f"{stats.get('cmdlines', 0)} cmdlines, "
+                        f"{stats.get('environ_reads', 0)} environs, "
+                        f"{stats.get('environ_cache_hits', 0)} cache hits, "
+                        f"{stats.get('emulator_candidates', 0)} emu candidates, "
+                        f"{stats.get('wine_hits', 0)} wine + "
+                        f"{stats.get('emulator_hits', 0)} emu hits "
+                        f"in {scan_ms:.1f}ms",
+                        "debug",
+                    )
+                if self.stop_requested:
+                    break
+                self.log_unknown(exes)
+                games = choose_games(
+                    exes,
+                    self.states.keys(),
+                    self.cfg["overrides"],
+                    self.index,
+                    self.cfg,
+                )
+                if self.args.dry_run:
+                    self.report_dry_run(games, exes)
+                    self.next_scan = scan_start + self.cfg["poll_seconds"]
+                    continue
+                selected = {game["exe"]: game for game in games}
+                self.update_presence(selected, exes)
+                if self.sessions_dirty:
+                    save_sessions(self.sessions)
+                    self.sessions_dirty = False
+                self.next_scan = scan_start + self.cfg["poll_seconds"]
+            except Exception as e:
+                log(f"unexpected error: {e}", "error")
+                self.next_scan = time.monotonic() + self.cfg["poll_seconds"]
+
+    def close(self):
+        log("shutting down")
+        for state in self.states.values():
+            close_state(state)
+        self.states.clear()
+        save_sessions(self.sessions)
+        release_instance_lock()
+        close_logging()
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.check_update:
@@ -2465,9 +3146,6 @@ def main(argv=None):
     if not index:
         log("no detectable database available; games will need overrides", "error")
     log(f"loaded {len(index)} executable mappings")
-    next_db_refresh = time.monotonic() + db_refresh_interval(
-        cfg, _DB_INFO.get("stale_fallback")
-    )
 
     if args.validate_config:
         valid = validate_config(cfg, index)
@@ -2479,256 +3157,14 @@ def main(argv=None):
         close_logging()
         return 0
 
-    sessions = load_sessions()
     base = runtime_dir(cfg) + "/discord-ipc"
-    states = {}
-    sessions_dirty = False
-    dry_signature = None
-    seen_unknown = set()
-
-    def stop(*_args):
-        log("shutting down")
-        for state in states.values():
-            close_state(state)
-        save_sessions(sessions)
-        release_instance_lock()
-        close_logging()
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-
-    # Deadline-based scheduling: scans that overrun (e.g. slow IPC) shift the
-    # next deadline instead of stacking sleeps, so delays can't accumulate.
-    next_scan = 0.0
-    while True:
-        try:
-            now = time.monotonic()
-            if now < next_scan:
-                time.sleep(next_scan - now)
-            if time.monotonic() >= next_db_refresh:
-                refreshed = refresh_db_index(cfg, index)
-                if refreshed is not None:
-                    index = refreshed
-                    log(
-                        f"refreshed game database: {len(index)} executable "
-                        f"mappings"
-                    )
-                else:
-                    log(
-                        "database refresh failed; keeping the current database",
-                        "warning",
-                    )
-                next_db_refresh = time.monotonic() + db_refresh_interval(
-                    cfg, _DB_INFO.get("stale_fallback")
-                )
-            scan_start = time.monotonic()
-            stats = {}
-            exes = scan_processes(
-                cfg["blocklist"],
-                cfg["hydra_markers"],
-                cfg["emulators_enabled"],
-                cfg["hydra_only"],
-                stats,
-            )
-            scan_ms = (time.monotonic() - scan_start) * 1000
-            if log_enabled("debug"):
-                log(
-                    f"scan: {stats.get('processes', 0)} procs, "
-                    f"{stats.get('cmdlines', 0)} cmdlines, "
-                    f"{stats.get('environ_reads', 0)} environs, "
-                    f"{stats.get('environ_cache_hits', 0)} cache hits, "
-                    f"{stats.get('emulator_candidates', 0)} emu candidates, "
-                    f"{stats.get('wine_hits', 0)} wine + "
-                    f"{stats.get('emulator_hits', 0)} emu hits "
-                    f"in {scan_ms:.1f}ms",
-                    "debug",
-                )
-
-            for exe in sorted(exes):
-                if exe in seen_unknown:
-                    continue
-                info = exes[exe]
-                if isinstance(info, dict) and info.get("kind") == "emulator":
-                    configured = bool(emulator_application_id(exe, info, cfg))
-                    message = (
-                        f"emulator '{info['emulator']}' detected '{info['rom_name']}' "
-                        f"but has no Discord application ID; configure "
-                        f"emulator_application_ids.{info['emulator']}"
-                    )
-                else:
-                    configured = bool(cfg["overrides"].get(exe) or index.get(exe))
-                    message = f"unrecognized executable '{exe}' (add an override in {CONFIG_PATH})"
-                if not configured:
-                    seen_unknown.add(exe)
-                    log(message, "warning")
-
-            games = choose_games(exes, states.keys(), cfg["overrides"], index, cfg)
-
-            if args.dry_run:
-                signature = tuple(
-                    (game["exe"], game["display_name"])
-                    for game in games
-                )
-                if signature != dry_signature:
-                    if games:
-                        for game in games:
-                            sources = ""
-                            info = exes.get(game["exe"], {})
-                            if isinstance(info, dict) and info.get("sources"):
-                                sources = f" sources={','.join(sorted(info['sources']))}"
-                            log(
-                                f"dry-run: detected game: {game['display_name']} "
-                                f"({game['exe']}) pid={game['pid']} "
-                                f"app_id={game['app_id']}{sources} (would report)"
-                            )
-                    else:
-                        log("dry-run: no supported games detected")
-                        if exes:
-                            # Log one line per unmatched process so users see why
-                            # nothing matched instead of only "no supported games".
-                            for exe in sorted(exes):
-                                reason, app_id = describe_unmatched(
-                                    exe, exes[exe], cfg["overrides"], index, cfg
-                                )
-                                suffix = f" app_id={app_id}" if app_id else ""
-                                log(f"dry-run: skipped '{exe}': {reason}{suffix}")
-                    dry_signature = signature
-                next_scan = scan_start + cfg["poll_seconds"]
-                continue
-
-            selected = {game["exe"]: game for game in games}
-            for exe in list(states):
-                if exe not in selected:
-                    log(f"game exited: {states[exe]['display_name']}; clearing presence")
-                    close_state(states.pop(exe))
-                    if sessions.pop(exe, None) is not None:
-                        sessions_dirty = True
-
-            for exe, game in selected.items():
-                current_tick = get_process_start_tick(game["pid"])
-                state = states.get(exe)
-                if game_restarted(state, game, current_tick):
-                    # The same executable relaunched between polls: do not keep
-                    # the old session's elapsed time or presence payload.
-                    log(
-                        f"game restarted: {state['display_name']} ({exe}); "
-                        f"resetting presence"
-                    )
-                    close_state(states.pop(exe))
-                    sessions.pop(exe, None)
-                    state = None
-                if state is None:
-                    start_ms = session_start(sessions, game, current_tick)
-                    previous_session = sessions.get(exe)
-                    sessions[exe] = {
-                        "start_ms": start_ms,
-                        "pid": game["pid"],
-                        "start_tick": current_tick,
-                    }
-                    sessions_dirty |= previous_session != sessions[exe]
-                    state = {
-                        **game,
-                        "start_ms": start_ms,
-                        "start_tick": current_tick,
-                        "client": RPCClient(
-                            base,
-                            cfg.get("socket_path", ""),
-                            cfg["max_socket_attempts"],
-                        ),
-                        "last_activity_sent": None,
-                        "last_activity_payload": None,
-                        "connection_failures": 0,
-                        "next_connection_attempt": 0.0,
-                    }
-                    states[exe] = state
-                    log(
-                        f"detected game: {game['display_name']} ({exe}) "
-                        f"app_id={game['app_id']}"
-                    )
-                else:
-                    metadata_changed = any(
-                        state[key] != game[key]
-                        for key in ("app_id", "display_name", "activity")
-                    )
-                    state.update(game)
-                    if metadata_changed:
-                        state["client"].close()
-                        state["last_activity_sent"] = None
-                        state["last_activity_payload"] = None
-                        state["connection_failures"] = 0
-                        state["next_connection_attempt"] = 0.0
-
-                now = time.monotonic()
-                if state["client"].sock is None:
-                    if now < state["next_connection_attempt"]:
-                        continue
-                    try:
-                        state["client"].connect(state["app_id"])
-                    except (OSError, ValueError) as e:
-                        state["connection_failures"] += 1
-                        delay = retry_delay(state["connection_failures"])
-                        state["next_connection_attempt"] = time.monotonic() + delay
-                        target = state["client"].path or f"{base}-0..{cfg['max_socket_attempts'] - 1}"
-                        log(
-                            f"could not connect to arRPC at {target} ({e}); "
-                            f"retrying in {delay}s",
-                            "warning",
-                        )
-                        continue
-                    state["connection_failures"] = 0
-                    state["next_connection_attempt"] = 0.0
-                    state["last_activity_sent"] = None
-                    state["last_activity_payload"] = None
-
-                now = time.monotonic()
-                if activity_due(
-                    state["last_activity_sent"],
-                    now,
-                    cfg["activity_refresh_seconds"],
-                ):
-                    activity = dict(state["activity"])
-                    activity["timestamps"] = {"start": state["start_ms"]}
-                    if not should_send_activity(
-                        state.get("last_activity_payload"),
-                        activity,
-                        cfg["refresh_unchanged_activities"],
-                    ):
-                        # Payload unchanged and periodic resends disabled:
-                        # verify the connection is still alive with a tiny
-                        # ping instead of a full activity resend.
-                        if state["client"].ping():
-                            state["last_activity_sent"] = now
-                        else:
-                            log("arRPC connection lost, will reconnect", "warning")
-                            state["client"].close()
-                            state["last_activity_payload"] = None
-                            state["connection_failures"] += 1
-                            delay = retry_delay(state["connection_failures"])
-                            state["next_connection_attempt"] = time.monotonic() + delay
-                    else:
-                        try:
-                            state["client"].send(
-                                "SET_ACTIVITY",
-                                {"activity": activity, "pid": state["pid"]},
-                            )
-                            state["last_activity_sent"] = now
-                            state["last_activity_payload"] = activity
-                        except (OSError, ValueError):
-                            log("arRPC connection lost, will reconnect", "warning")
-                            state["client"].close()
-                            state["connection_failures"] += 1
-                            delay = retry_delay(state["connection_failures"])
-                            state["next_connection_attempt"] = time.monotonic() + delay
-
-            if sessions_dirty:
-                save_sessions(sessions)
-                sessions_dirty = False
-            next_scan = scan_start + cfg["poll_seconds"]
-
-        except Exception as e:
-            log(f"unexpected error: {e}", "error")
-            next_scan = time.monotonic() + cfg["poll_seconds"]
+    watcher = Watcher(cfg, index, args, base)
+    watcher.install_signal_handlers()
+    try:
+        watcher.run()
+    finally:
+        watcher.close()
+    return 0
 
 
 if __name__ == "__main__":

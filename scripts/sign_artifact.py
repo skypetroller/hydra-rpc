@@ -23,14 +23,19 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
-ED25519_PATH = ROOT / "src" / "ed25519.py"
+SIGNING_PATH = ROOT / "scripts" / "ed25519_sign.py"
 
-# Import only the standalone Ed25519 implementation. Signing must never
-# execute the full bundle (or any other repository code) in the process that
-# holds the release seed.
-_spec = importlib.util.spec_from_file_location("hydra_rpc_ed25519", ED25519_PATH)
-ed25519 = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ed25519)
+# Import only the standalone signing module. Signing must never execute the
+# full bundle (or any other repository code) in the process that holds the
+# release seed.
+_spec = importlib.util.spec_from_file_location(
+    "hydra_rpc_ed25519_sign", SIGNING_PATH
+)
+signing = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(signing)
+ed25519 = signing.ed25519
+ed25519_public_key = signing.ed25519_public_key
+ed25519_sign = signing.ed25519_sign
 
 COMMENT = "untrusted comment: hydra-rpc release signature\n"
 DEFAULT_KEY = "~/.config/hydra-rpc/signing.key"
@@ -67,7 +72,7 @@ def main(argv):
         return 2
     target = Path(argv[0])
     output = Path(argv[1]) if len(argv) > 1 else Path(str(target) + ".sig")
-    signature = ed25519.ed25519_sign(target.read_bytes(), load_seed())
+    signature = ed25519_sign(target.read_bytes(), load_seed())
     output.write_text(COMMENT + base64.b64encode(signature).decode("ascii") + "\n")
     print(f"signed {target} -> {output} (ed25519)")
     return 0

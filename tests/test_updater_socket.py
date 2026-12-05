@@ -3,7 +3,9 @@
 import base64
 import hashlib
 import io
+import json
 import os
+import struct
 import unittest
 import urllib.error
 from pathlib import Path
@@ -13,6 +15,13 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).parents[1] / "hydra-rpc"
 NAMESPACE = {"__name__": "hydra_rpc_test_updater_socket"}
 exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), NAMESPACE)
+
+SIGNING_SCRIPT = Path(__file__).parents[1] / "scripts" / "ed25519_sign.py"
+SIGNING = {
+    "__name__": "hydra_rpc_test_updater_signing",
+    "__file__": str(SIGNING_SCRIPT),
+}
+exec(compile(SIGNING_SCRIPT.read_text(), str(SIGNING_SCRIPT), "exec"), SIGNING)
 
 SOURCE = NAMESPACE["validate_update_source"](Path(
     __file__).parents[1].joinpath("hydra-rpc").read_bytes())
@@ -98,7 +107,7 @@ class UpdaterSignatureTests(unittest.TestCase):
         "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
 
     def setUp(self):
-        public = NAMESPACE["ed25519_public_key"](self.SEED)
+        public = SIGNING["ed25519_public_key"](self.SEED)
         keys = patch.dict(NAMESPACE, {"UPDATE_PUBLIC_KEYS": (public.hex(),)})
         keys.start()
         self.addCleanup(keys.stop)
@@ -106,7 +115,7 @@ class UpdaterSignatureTests(unittest.TestCase):
         self.signature_body = self._sign(self.checksum_body, self.SEED)
 
     def _sign(self, body, seed):
-        signature = NAMESPACE["ed25519_sign"](body, seed)
+        signature = SIGNING["ed25519_sign"](body, seed)
         return b"untrusted comment: test\n" + base64.b64encode(signature) + b"\n"
 
     def _fetch(self, **kwargs):
@@ -140,6 +149,23 @@ class UpdaterSignatureTests(unittest.TestCase):
         other_seed = os.urandom(32)
         with self.assertRaises(ValueError):
             self._fetch(sig_body=self._sign(self.checksum_body, other_seed))
+
+    def test_small_order_public_key_rejected(self):
+        # A=identity makes every signature verify for any message under the
+        # plain RFC 8032 equation; the updater must refuse such a key.
+        identity = (1).to_bytes(32, "little")
+        curve = SIGNING["ed25519"]
+        encoded_base = curve._ed_encode_point(curve._ED_BASE)
+        signature = encoded_base + (1).to_bytes(32, "little")
+        self.assertTrue(
+            NAMESPACE["ed25519_verify"](signature, b"message", identity)
+        )
+        with patch.dict(
+            NAMESPACE, {"UPDATE_PUBLIC_KEYS": (identity.hex(),)}
+        ):
+            self.assertFalse(
+                NAMESPACE["verify_update_signature"](b"message", signature)
+            )
 
     def test_malformed_signature_rejected(self):
         with self.assertRaises(ValueError):
@@ -260,6 +286,16 @@ class UpdaterSignatureTests(unittest.TestCase):
 
 
 class UpdaterVersionParsingTests(unittest.TestCase):
+    def test_update_urls_are_release_assets(self):
+        self.assertIn("/releases/latest/download/hydra-rpc", NAMESPACE["UPDATE_URL"])
+        self.assertTrue(NAMESPACE["UPDATE_URL"].endswith("/hydra-rpc"))
+        self.assertEqual(
+            NAMESPACE["UPDATE_SHA_URL"], NAMESPACE["UPDATE_URL"] + ".sha256"
+        )
+        self.assertEqual(
+            NAMESPACE["UPDATE_SIG_URL"], NAMESPACE["UPDATE_SHA_URL"] + ".sig"
+        )
+
     def test_parse_version(self):
         parse = NAMESPACE["parse_version"]
         self.assertEqual(parse("1.2.3"), (1, 2, 3))
@@ -370,15 +406,102 @@ class SocketDiscoveryTests(unittest.TestCase):
             def sendall(self, data):
                 pass
 
+        ready = (NAMESPACE["IPC_FRAME"], {"cmd": "DISPATCH", "evt": "READY"})
         with (
             patch.dict(NAMESPACE, {"_LAST_GOOD_SOCKET_PATH": ""}),
             patch.object(NAMESPACE["RPCClient"], "_connect", return_value=Dummy()),
-            patch.dict(NAMESPACE, {"read_frame": lambda _sock, _timeout: None}),
+            patch.dict(NAMESPACE, {"read_frame": lambda _sock, _timeout: ready}),
         ):
             client.connect("123")
             self.assertEqual(
                 NAMESPACE["_LAST_GOOD_SOCKET_PATH"], "/base/discord-ipc-0"
             )
+
+    def test_connect_requires_a_ready_frame(self):
+        client = NAMESPACE["RPCClient"]("/base/discord-ipc", max_socket_attempts=1)
+
+        class Dummy:
+            def sendall(self, data):
+                pass
+
+            def close(self):
+                pass
+
+        with (
+            patch.object(NAMESPACE["RPCClient"], "_connect", return_value=Dummy()),
+            patch.dict(NAMESPACE, {
+                "read_frame": lambda _sock, _timeout: (
+                    NAMESPACE["IPC_FRAME"],
+                    {"cmd": "DISPATCH", "evt": "SOMETHING_ELSE"},
+                ),
+            }),
+        ):
+            with self.assertRaises(ValueError):
+                client.connect("123")
+
+    def test_connect_answers_server_ping_before_ready(self):
+        client = NAMESPACE["RPCClient"]("/base/discord-ipc", max_socket_attempts=1)
+        sent = []
+
+        class Dummy:
+            def sendall(self, data):
+                sent.append(data)
+
+            def close(self):
+                pass
+
+        frames = [
+            (NAMESPACE["IPC_PING"], {"nonce": "server"}),
+            (NAMESPACE["IPC_FRAME"], {"cmd": "DISPATCH", "evt": "READY"}),
+        ]
+
+        def fake_read(_sock, _timeout):
+            return frames.pop(0)
+
+        with (
+            patch.object(NAMESPACE["RPCClient"], "_connect", return_value=Dummy()),
+            patch.dict(NAMESPACE, {"read_frame": fake_read}),
+        ):
+            client.connect("123")
+
+        msg_type, size = struct.unpack("<II", sent[-1][:8])
+        self.assertEqual(msg_type, NAMESPACE["IPC_PONG"])
+        self.assertEqual(json.loads(sent[-1][8:]), {"nonce": "server"})
+
+    def test_send_logs_and_rejects_error_acks(self):
+        client = NAMESPACE["RPCClient"]("/base/discord-ipc")
+        client.sock = type("Dummy", (), {"sendall": lambda self, data: None})()
+        logged = []
+
+        with (
+            patch.dict(NAMESPACE, {
+                "read_frame": lambda _sock, _timeout: (
+                    NAMESPACE["IPC_FRAME"],
+                    {
+                        "cmd": "SET_ACTIVITY",
+                        "evt": "ERROR",
+                        "nonce": "1",
+                        "data": {"code": 4000, "message": "bad activity"},
+                    },
+                ),
+                "log": lambda message, level="info": logged.append((message, level)),
+            }),
+        ):
+            with self.assertRaises(ValueError):
+                client.send("SET_ACTIVITY", {})
+        self.assertTrue(any("rejected" in message for message, _level in logged))
+
+    def test_send_rejects_ack_nonce_mismatch(self):
+        client = NAMESPACE["RPCClient"]("/base/discord-ipc")
+        client.sock = type("Dummy", (), {"sendall": lambda self, data: None})()
+        with patch.dict(NAMESPACE, {
+            "read_frame": lambda _sock, _timeout: (
+                NAMESPACE["IPC_FRAME"],
+                {"cmd": "SET_ACTIVITY", "nonce": "999"},
+            ),
+        }):
+            with self.assertRaises(ValueError):
+                client.send("SET_ACTIVITY", {})
 
     def test_connect_failure_raises(self):
         client = NAMESPACE["RPCClient"]("/base/discord-ipc", max_socket_attempts=1)

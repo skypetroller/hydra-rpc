@@ -88,7 +88,10 @@ def resolve_game(exe, info, overrides, index, cfg):
     if isinstance(info, dict) and info.get("kind") == "emulator":
         return resolve_emulator_game(exe, info, cfg)
 
-    app = overrides.get(exe) or index.get(exe)
+    app = overrides.get(exe)
+    if not app:
+        path = info.get("path") if isinstance(info, dict) else None
+        app = lookup_game(index, exe, path)
     if not app:
         return None
 
@@ -146,6 +149,22 @@ def emulator_override(exe, info, cfg):
     )
 
 
+def emulator_blocklist_keys(info):
+    """Names that can block an emulator: ROM title, profile id, display name."""
+    profile = info.get("emulator", "")
+    keys = {info["rom_name"].casefold()}
+    if profile:
+        keys.add(profile.casefold())
+        display_name = DEFAULT_EMULATOR_NAMES.get(profile)
+        if display_name:
+            keys.add(display_name.casefold())
+    return keys
+
+
+def emulator_is_blocked(info, cfg):
+    return bool(emulator_blocklist_keys(info) & cfg["blocklist_names"])
+
+
 def emulator_application_id(exe, info, cfg):
     override = emulator_override(exe, info, cfg)
     return (override or {}).get("id") or cfg["emulator_application_ids"].get(
@@ -158,8 +177,7 @@ def resolve_emulator_game(exe, info, cfg):
     if not app_id:
         return None
 
-    game_name_key = info["rom_name"].casefold()
-    if app_id in cfg["blocklist_ids"] or game_name_key in cfg["blocklist_names"]:
+    if app_id in cfg["blocklist_ids"] or emulator_is_blocked(info, cfg):
         return None
 
     if cfg["hydra_only"] and "hydra" not in info.get("sources", set()):

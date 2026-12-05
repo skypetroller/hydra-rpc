@@ -85,8 +85,6 @@ class ConfigMigrationTests(unittest.TestCase):
         self.assertIs(result, cfg)
 
     def test_ensure_config_writes_version(self):
-        import os as real_os
-
         written = {}
         real_open = open
 
@@ -114,7 +112,22 @@ class ConfigMigrationTests(unittest.TestCase):
             patch("builtins.open", side_effect=fake_open),
         ):
             NAMESPACE["ensure_config"](dict(NAMESPACE["DEFAULT_CONFIG"]))
-        self.assertIn('"config_version"', written.get("text", ""))
+        self.assertEqual(
+            json.loads(written.get("text", "")),
+            {"config_version": NAMESPACE["CONFIG_VERSION"]},
+        )
+
+    def test_default_blocklist_is_additive(self):
+        cfg = load_from({"blocklist": ["my-custom.exe"]})
+        self.assertIn("my-custom.exe", cfg["blocklist"])
+        self.assertTrue(
+            NAMESPACE["DEFAULT_BLOCKLIST"].issubset(cfg["blocklist"])
+        )
+
+    def test_invalid_rich_activity_is_flagged(self):
+        cfg = load_from({"rich_activity": {"details": 42}})
+        self.assertTrue(cfg.get("_rich_activity_invalid"))
+        self.assertEqual(cfg["rich_activity"], {})
 
 
 if __name__ == "__main__":

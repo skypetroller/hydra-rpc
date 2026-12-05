@@ -1,0 +1,20 @@
+[project]
+name = "hydra-rpc"
+version = "1.2.5"
+description = "Report Wine/Proton and emulator games to Discord via arRPC"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+# Keep CI focused on real errors. Formatting is not enforced.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# src/ modules are concatenated into the single-file bundle. Names imported by
+# header.py are intentionally "unused" in that file, and later modules rely on
+# those imports, so per-module static analysis cannot see them.
+"src/header.py" = ["F401"]
+"src/*.py" = ["F821"]

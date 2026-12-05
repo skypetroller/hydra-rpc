@@ -5,6 +5,48 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.5] - 2026-11-29
+
+### Fixed
+
+- A first run that cannot download the game database now retries after about
+  60 seconds with bounded exponential backoff (up to one hour) instead of
+  waiting for the full `db_ttl_seconds` (seven days by default).
+- A new config file contains only `config_version`; defaults are no longer
+  frozen into the user's config. Built-in blocklist entries are additive, so
+  new service executables reach existing configs.
+- The executable index only accepts `win32` entries, keeps every game that
+  shares a basename, and resolves duplicates by the longest matching path
+  suffix. Ambiguous names are skipped (and reported by `--status`) instead of
+  silently reporting the first game in the database.
+- IPC now requires a `READY` handshake, checks `SET_ACTIVITY` acknowledgements
+  (including the nonce), logs error acknowledgements, and answers server
+  `PING` frames with `PONG` instead of timing out.
+- `blocklist_names` also matches emulator profile and display names such as
+  `RetroArch`, not only ROM titles.
+- Session cache keys include the kernel boot id together with the PID and
+  process start tick, so two instances that share an executable basename
+  cannot reuse each other's elapsed time.
+- Invalid `rich_activity` settings are reported by `--validate-config` instead
+  of being accepted silently.
+- The signal handler only sets a stop flag; `close_state()`, session saving,
+  lock release, and logging shutdown run in the main loop's cleanup path.
+
+### Changed
+
+- The updater downloads `releases/latest/download/...` release assets instead
+  of the mutable `main` branch, so the script, checksum, and signature always
+  come from the same release.
+- Ed25519 signing helpers moved out of the shipped script into
+  `scripts/ed25519_sign.py`; the runtime only contains verification. The
+  updater rejects small-order public keys.
+- HTTP requests use a versioned User-Agent derived from `SCRIPT_VERSION`.
+- The watcher loop lives in a `Watcher` class with a clear run/cleanup
+  boundary.
+- Added systemd hardening (`NoNewPrivileges=yes` and
+  `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`), ruff linting, a Python
+  3.11-3.14 CI matrix, and SHA-pinned GitHub Actions.
+
 ## [1.2.4] - 2026-11-14
 
 ### Added

@@ -7,6 +7,8 @@ Type=simple
 ExecStart=/usr/local/bin/hydra-rpc
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=default.target

@@ -66,7 +66,7 @@ shown in the activity details. Emulator matching uses exact executable names (su
 ## Requirements
 
 - Linux
-- Python 3 (no extra Python packages are required)
+- Python 3.11 or newer (no extra Python packages are required)
 - A running [arRPC](https://github.com/OpenAsar/arrpc) server, either standalone or
   provided by your Discord client
 - A Discord client that consumes arRPC, such as [Vesktop](https://github.com/Vencord/Vesktop)
@@ -331,9 +331,11 @@ Before installing, the download is verified in layers:
 4. **Syntax check** — always performed after the signature and checksum pass.
 
 Transient checksum or signature mismatches are retried once, covering the brief
-window where a freshly pushed script and its metadata can disagree on the raw
-CDN. `--check-update` reports HTTP or network errors for metadata separately
-instead of treating them as "not signed".
+window where a freshly published release and its metadata can disagree on the
+release CDN. `--check-update` reports HTTP or network errors for metadata
+separately instead of treating them as "not signed". The updater downloads the
+`releases/latest/download/...` assets, so it never sees a script, checksum, and
+signature from different commits.
 
 Downloaded update metadata, the script, and the game database are size-capped,
 so a malformed or hostile response cannot exhaust memory. Releases attach
@@ -473,8 +475,9 @@ Optional file logging can be enabled with the `log_file` setting. For example:
 ## Configuration
 
 The configuration file is `~/.config/hydra-rpc/config.json`. It is created automatically
-the first time the watcher runs. Existing files are not overwritten when new options are
-added, so add new settings manually when needed.
+the first time the watcher runs, containing only `config_version`. Defaults stay in
+the script, so existing files are not overwritten and newly added defaults (including
+blocklist entries) continue to apply. Add settings manually when needed.
 
 | Setting                    | Default                         | Description                                      |
 | -------------------------- | ------------------------------- | ------------------------------------------------ |
@@ -494,9 +497,9 @@ added, so add new settings manually when needed.
 | `emulator_application_ids` | RetroArch/PCSX2/Dolphin preset | Per-emulator Discord application IDs (all-digit; empty = unconfigured) |
 | `emulator_activity_template` | `"{emulator_name}"`           | Template for the emulator activity name          |
 | `emulator_overrides`       | `{}`                            | Per-emulator or per-ROM application mappings     |
-| `blocklist`                | Wine service processes          | Executable names never reported                   |
+| `blocklist`                | Wine service processes          | Executable names never reported (defaults are always applied; entries add to them) |
 | `blocklist_ids`            | `[]`                            | Discord application IDs never reported (all-digit) |
-| `blocklist_names`          | `[]`                            | Case-insensitive game names never reported        |
+| `blocklist_names`          | `[]`                            | Case-insensitive game, emulator, or ROM names never reported |
 | `activity_template`        | `"{game_name}"`                | Template for the activity name                   |
 | `rich_activity`             | `{}`                            | Additional Discord activity fields               |
 | `log_file`                 | `""`                            | Optional log file                                |
@@ -545,9 +548,15 @@ specific enough:
 ```json
 {
   "blocklist_ids": ["123456789012345678"],
-  "blocklist_names": ["Demo Game"]
+  "blocklist_names": ["Demo Game", "RetroArch"]
 }
 ```
+
+`blocklist_names` matches Wine game names and, for emulators, the ROM title,
+emulator profile (`retroarch`), or display name (`RetroArch`). A missing
+`blocklist` uses the built-in service list; custom entries are added to that
+list rather than replacing it, so new built-in entries still reach existing
+configs.
 
 For a game missing from Discord's database, add a manual mapping:
 
@@ -616,20 +625,27 @@ make lint   # syntax + JSON schema/example validation
 make check  # verify + test + lint + status-contract
 ```
 
+CI runs the suite on Python 3.11 through 3.14 (3.11 is the minimum supported
+version, also declared in `pyproject.toml`) and runs `ruff check .` with the
+pinned version in `.github/workflows/test.yml`. Install it locally with
+`python3 -m pip install ruff==0.17.6`.
+
 `make sha256` regenerates the committed `hydra-rpc.sha256` the updater
 verifies (including its `version X.Y.Z` line); `make sign` signs it into
 `hydra-rpc.sha256.sig` using the private key at
 `~/.config/hydra-rpc/signing.key` or `$HYDRA_RPC_SIGNING_KEY`
 (hex/base64, never committed). The key file must be owner-only
 (`chmod 600`); the signer refuses group/world-readable keys and imports only
-`src/ed25519.py`, never executing the release bundle. Commit the bundle,
-checksum, and signature together; CI fails when the signature is stale
-(`scripts/check_sig.py`). The public half is embedded in the script
-(`UPDATE_PUBLIC_KEYS`, fingerprint `1215387a4796f96d`). Tagging `vX.Y.Z`
-publishes a GitHub Release with the three files as assets (see
-`.github/workflows/release.yml`).
+`scripts/ed25519_sign.py` (which in turn imports the curve code from
+`src/ed25519.py`), never executing the release bundle. Signing helpers are not
+included in the shipped script. Commit the bundle, checksum, and signature
+together; CI fails when the signature is stale (`scripts/check_sig.py`). The
+public half is embedded in the script (`UPDATE_PUBLIC_KEYS`, fingerprint
+`1215387a4796f96d`). Tagging `vX.Y.Z` publishes a GitHub Release with the three
+files as assets (see `.github/workflows/release.yml`).
 
-Tests run automatically for pushes and pull requests through GitHub Actions.
+Tests and lint run automatically for pushes and pull requests through GitHub
+Actions; workflow actions are pinned by commit SHA.
 
 ## License
 

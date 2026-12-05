@@ -72,6 +72,29 @@ class RPCClient:
             s.close()
             raise
 
+    def _read_frame(self, timeout):
+        """Read one frame, answering server PINGs, or return None on timeout."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            frame = read_frame(self.sock, remaining)
+            if frame is None:
+                return None
+            msg_type, payload = frame
+            if msg_type == IPC_PING:
+                try:
+                    self.sock.sendall(
+                        encode_frame(
+                            IPC_PONG, payload if payload is not None else {}
+                        )
+                    )
+                except OSError:
+                    return None
+                continue
+            return frame
+
     def candidate_paths(self):
         if self.socket_path:
             return [self.socket_path]
@@ -116,30 +139,67 @@ class RPCClient:
             self.path = self.socket_path or None
             raise last_error or OSError(f"no arRPC socket found under {self.base}")
         try:
-            self.sock.sendall(encode_frame(IPC_HANDSHAKE, {"v": 1, "client_id": client_id}))
-            read_frame(self.sock, HANDSHAKE_READ_TIMEOUT)  # drain READY
+            self.sock.sendall(
+                encode_frame(IPC_HANDSHAKE, {"v": 1, "client_id": client_id})
+            )
+            reply = self._read_frame(HANDSHAKE_READ_TIMEOUT)
+            if not reply:
+                raise ValueError("arRPC handshake timed out waiting for READY")
+            msg_type, payload = reply
+            if (
+                msg_type != IPC_FRAME
+                or not isinstance(payload, dict)
+                or payload.get("evt") != "READY"
+            ):
+                raise ValueError("arRPC handshake did not return a READY frame")
         except (OSError, ValueError):
             self.close()
             raise
         self.client_id = client_id
 
     def send(self, cmd, args):
+        if self.sock is None:
+            raise OSError("not connected to arRPC")
         self.nonce += 1
+        nonce = str(self.nonce)
         self.sock.sendall(
-            encode_frame(IPC_FRAME, {"cmd": cmd, "args": args, "nonce": str(self.nonce)})
+            encode_frame(IPC_FRAME, {"cmd": cmd, "args": args, "nonce": nonce})
         )
-        read_frame(self.sock, ACTIVITY_ACK_TIMEOUT)  # drain ack (content ignored)
+        reply = self._read_frame(ACTIVITY_ACK_TIMEOUT)
+        if reply is None:
+            raise ValueError(f"{cmd} ack timed out")
+        msg_type, payload = reply
+        if msg_type != IPC_FRAME or not isinstance(payload, dict):
+            raise ValueError(f"{cmd} ack was not a JSON frame")
+        if payload.get("cmd") not in (cmd, None):
+            raise ValueError(f"{cmd} ack was for {payload.get('cmd')!r}")
+        if payload.get("evt") == "ERROR":
+            data = payload.get("data")
+            if isinstance(data, dict):
+                detail = (
+                    f"{data.get('code', '?')}: "
+                    f"{data.get('message', 'unknown error')}"
+                )
+            else:
+                detail = str(data) if data is not None else "unknown error"
+            log(f"arRPC rejected {cmd}: {detail}", "warning")
+            raise ValueError(f"{cmd} rejected by arRPC: {detail}")
+        if str(payload.get("nonce", "")) != nonce:
+            raise ValueError(f"{cmd} ack nonce mismatch")
+        return payload
 
     def ping(self):
         # Cheap liveness probe: a few bytes round-trip instead of a full
         # activity resend. Returns True only on a matching PONG echo, False on
         # timeout/closed socket/oversized frame (ValueError), so the loop
         # treats protocol-level breakage as a dead connection and reconnects.
+        if self.sock is None:
+            return False
         try:
             self.nonce += 1
             payload = {"nonce": str(self.nonce)}
             self.sock.sendall(encode_frame(IPC_PING, payload))
-            reply = read_frame(self.sock, PING_PROBE_TIMEOUT)
+            reply = self._read_frame(PING_PROBE_TIMEOUT)
         except (OSError, ValueError):
             return False
         return bool(reply) and reply[0] == IPC_PONG and reply[1] == payload

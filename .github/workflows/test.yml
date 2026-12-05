@@ -8,25 +8,25 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.x"
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check ruff==0.17.6
+      - name: Lint with ruff
+        run: ruff check .
       - name: Verify bundle matches src/
         run: python3 build.py --check
-      - name: Run Python tests
-        run: python -m unittest discover --start-directory tests --verbose
       - name: Validate Python syntax
         run: python -B -c "import ast; ast.parse(open('hydra-rpc').read())"
       - name: Validate JSON (schema + example)
         run: python -c "import json; json.load(open('hydra-rpc.schema.json')); json.load(open('config.example.json')); print('JSON OK')"
-      - name: Check Makefile targets
-        run: make lint
       - name: Enforce config schema contract
         run: python3 scripts/check_config_schema.py
       - name: Live status JSON contract
@@ -40,3 +40,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y desktop-file-utils
           desktop-file-validate hydra-rpc.desktop
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Minimum supported version is 3.11 (also declared in pyproject.toml).
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run Python tests
+        run: python -m unittest discover --start-directory tests --verbose

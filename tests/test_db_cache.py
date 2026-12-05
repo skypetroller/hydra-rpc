@@ -14,8 +14,16 @@ NAMESPACE = {"__name__": "hydra_rpc_test_db_cache"}
 exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), NAMESPACE)
 
 SAMPLE_DB = [
-    {"id": "123", "name": "Game", "executables": [{"name": "Game.exe"}]},
+    {
+        "id": "123",
+        "name": "Game",
+        "executables": [{"name": "Game.exe", "os": "win32"}],
+    },
 ]
+
+SAMPLE_INDEX = {
+    "game.exe": [{"path": "game.exe", "id": "123", "name": "Game"}],
+}
 
 
 def make_cfg(**overrides):
@@ -36,7 +44,7 @@ class DbCacheTests(unittest.TestCase):
                     "download_db": lambda _url: (_ for _ in ()).throw(AssertionError("must not download")),
                 }):
                     index = NAMESPACE["load_db"](make_cfg())
-        self.assertEqual(index, {"game.exe": ("123", "Game")})
+        self.assertEqual(index, SAMPLE_INDEX)
 
     def test_expired_cache_triggers_download(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -47,7 +55,7 @@ class DbCacheTests(unittest.TestCase):
             with patch.dict(NAMESPACE, {"DB_CACHE": str(cache), "CACHE_DIR": directory}):
                 with patch.dict(NAMESPACE, {"download_db": lambda _url: SAMPLE_DB}):
                     index = NAMESPACE["load_db"](make_cfg())
-        self.assertEqual(index, {"game.exe": ("123", "Game")})
+        self.assertEqual(index, SAMPLE_INDEX)
 
     def test_download_failure_uses_stale_cache(self):
         import urllib.error
@@ -66,7 +74,7 @@ class DbCacheTests(unittest.TestCase):
                     # NOTE: capture inside the block — patch.dict restores the
                     # whole namespace dict on exit, discarding global rebinding.
                     stale = NAMESPACE["_DB_INFO"]["stale_fallback"]
-        self.assertEqual(index, {"game.exe": ("123", "Game")})
+        self.assertEqual(index, SAMPLE_INDEX)
         self.assertTrue(stale)
 
     def test_corrupt_stale_cache_does_not_crash(self):
@@ -95,7 +103,7 @@ class DbCacheTests(unittest.TestCase):
                 with patch.dict(NAMESPACE, {"download_db": lambda _url: [1, 2, 3]}):
                     index = NAMESPACE["load_db"](make_cfg())
             cached_after = json.loads(cache.read_text())
-        self.assertEqual(index, {"game.exe": ("123", "Game")})
+        self.assertEqual(index, SAMPLE_INDEX)
         self.assertEqual(cached_after, SAMPLE_DB)
 
     def test_empty_download_does_not_replace_cache(self):
@@ -109,7 +117,7 @@ class DbCacheTests(unittest.TestCase):
                     index = NAMESPACE["load_db"](make_cfg())
                     stale = NAMESPACE["_DB_INFO"]["stale_fallback"]
             cached_after = json.loads(cache.read_text())
-        self.assertEqual(index, {"game.exe": ("123", "Game")})
+        self.assertEqual(index, SAMPLE_INDEX)
         self.assertEqual(cached_after, SAMPLE_DB)
         self.assertTrue(stale)
 
@@ -121,7 +129,7 @@ class DbCacheTests(unittest.TestCase):
                 with patch.dict(NAMESPACE, {"download_db": lambda _url: SAMPLE_DB}):
                     index = NAMESPACE["load_db"](make_cfg())
             cached_after = json.loads(cache.read_text())
-        self.assertEqual(index, {"game.exe": ("123", "Game")})
+        self.assertEqual(index, SAMPLE_INDEX)
         self.assertEqual(cached_after, SAMPLE_DB)
 
     def test_db_refresh_interval_floor_and_stale_retry(self):
@@ -134,6 +142,21 @@ class DbCacheTests(unittest.TestCase):
         self.assertEqual(
             interval(make_cfg(), stale_fallback=True),
             NAMESPACE["DB_REFRESH_MIN_SECONDS"],
+        )
+
+    def test_empty_database_retries_with_bounded_backoff(self):
+        interval = NAMESPACE["db_refresh_interval"]
+        self.assertEqual(
+            interval(make_cfg(), empty=True, failures=1),
+            NAMESPACE["DB_EMPTY_RETRY_INITIAL_SECONDS"],
+        )
+        self.assertEqual(
+            interval(make_cfg(), empty=True, failures=2),
+            2 * NAMESPACE["DB_EMPTY_RETRY_INITIAL_SECONDS"],
+        )
+        self.assertEqual(
+            interval(make_cfg(), empty=True, failures=100),
+            NAMESPACE["DB_EMPTY_RETRY_MAX_SECONDS"],
         )
 
     def _refresh(self, download, cache_age_days=8):
@@ -150,9 +173,18 @@ class DbCacheTests(unittest.TestCase):
             return refreshed, json.loads(cache.read_text())
 
     def test_refresh_returns_the_new_index_after_a_successful_download(self):
-        new_db = [{"id": "456", "name": "Other", "executables": [{"name": "Other.exe"}]}]
+        new_db = [
+            {
+                "id": "456",
+                "name": "Other",
+                "executables": [{"name": "Other.exe", "os": "win32"}],
+            }
+        ]
         refreshed, cached = self._refresh(lambda _url: new_db)
-        self.assertEqual(refreshed, {"other.exe": ("456", "Other")})
+        self.assertEqual(
+            refreshed,
+            {"other.exe": [{"path": "other.exe", "id": "456", "name": "Other"}]},
+        )
         self.assertEqual(cached, new_db)
 
     def test_failed_refresh_keeps_the_current_index(self):
@@ -178,7 +210,7 @@ class DbCacheTests(unittest.TestCase):
             lambda _url: (_ for _ in ()).throw(AssertionError("must not download")),
             cache_age_days=1,
         )
-        self.assertEqual(refreshed, {"game.exe": ("123", "Game")})
+        self.assertEqual(refreshed, SAMPLE_INDEX)
 
     def test_cache_files_are_owner_only(self):
         import stat
@@ -194,10 +226,11 @@ class DbCacheTests(unittest.TestCase):
                 with patch.dict(NAMESPACE, {"download_db": lambda _url: SAMPLE_DB}):
                     NAMESPACE["load_db"](make_cfg())
                 NAMESPACE["save_sessions"]({
-                    "game.exe": {
+                    "boot:1:1:game.exe": {
                         "start_ms": int(time.time() * 1000),
                         "pid": 1,
                         "start_tick": 1,
+                        "boot_id": "boot",
                     },
                 })
             self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
@@ -233,15 +266,45 @@ class DbCacheTests(unittest.TestCase):
         # hand-edited cache mixes types and exceeds MAX_SESSION_ENTRIES.
         now_ms = 1_700_000_000_000
         sessions = {
-            f"a{i}.exe": {"start_ms": now_ms - 1000, "pid": i, "start_tick": i}
+            f"boot:{i}:{i}:a{i}.exe": {
+                "start_ms": now_ms - 1000,
+                "pid": i,
+                "start_tick": i,
+                "boot_id": "boot",
+            }
             for i in range(300)
         }
-        sessions["str.exe"] = {
-            "start_ms": str(now_ms - 500), "pid": 9, "start_tick": 9,
+        sessions["boot:9:9:str.exe"] = {
+            "start_ms": str(now_ms - 500),
+            "pid": 9,
+            "start_tick": 9,
+            "boot_id": "boot",
         }
         pruned = NAMESPACE["prune_sessions"](sessions, now_ms)
         self.assertEqual(len(pruned), NAMESPACE["MAX_SESSION_ENTRIES"])
-        self.assertIn("str.exe", pruned)
+        self.assertIn("boot:9:9:str.exe", pruned)
+
+    def test_session_keys_disambiguate_boot_and_process_identity(self):
+        with patch.dict(NAMESPACE, {"get_boot_id": lambda: "boot-a"}):
+            key = NAMESPACE["session_key"]("game.exe", 42, 99)
+            self.assertEqual(key, "boot-a:42:99:game.exe")
+            self.assertNotEqual(
+                NAMESPACE["session_key"]("game.exe", 43, 99), key
+            )
+            self.assertNotEqual(
+                NAMESPACE["session_key"]("game.exe", 42, 100), key
+            )
+        with patch.dict(NAMESPACE, {"get_boot_id": lambda: "boot-b"}):
+            self.assertNotEqual(
+                NAMESPACE["session_key"]("game.exe", 42, 99), key
+            )
+
+    def test_prune_sessions_drops_records_without_boot_id(self):
+        now_ms = 1_700_000_000_000
+        sessions = {
+            "legacy.exe": {"start_ms": now_ms, "pid": 1, "start_tick": 1},
+        }
+        self.assertEqual(NAMESPACE["prune_sessions"](sessions, now_ms), {})
 
     def test_max_activities_limits_reported_games(self):
         cfg = make_cfg(max_activities=1)

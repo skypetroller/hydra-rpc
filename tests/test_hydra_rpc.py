@@ -40,13 +40,48 @@ class HydraRpcTests(unittest.TestCase):
                 "id": "123",
                 "name": "Example",
                 "executables": [
-                    {"name": "launcher.exe", "is_launcher": True},
-                    {"name": r"Example\\Example.exe", "is_launcher": False},
+                    {"name": "launcher.exe", "is_launcher": True, "os": "win32"},
+                    {"name": r"Example\\Example.exe", "is_launcher": False, "os": "win32"},
+                    {"name": "mac-only.app", "os": "darwin"},
                 ],
             }
         ])
 
-        self.assertEqual(index, {"example.exe": ("123", "Example")})
+        self.assertEqual(
+            index,
+            {
+                "example.exe": [
+                    {"path": "example/example.exe", "id": "123", "name": "Example"}
+                ]
+            },
+        )
+
+    def test_database_index_keeps_all_games_with_the_same_basename(self):
+        index = NAMESPACE["build_index"]([
+            {
+                "id": "1",
+                "name": "First",
+                "executables": [{"name": "first/game.exe", "os": "win32"}],
+            },
+            {
+                "id": "2",
+                "name": "Second",
+                "executables": [{"name": "second/game.exe", "os": "win32"}],
+            },
+        ])
+
+        self.assertEqual(len(index["game.exe"]), 2)
+        self.assertEqual(
+            NAMESPACE["lookup_game"](index, "game.exe", "/games/second/game.exe"),
+            ("2", "Second"),
+        )
+        self.assertEqual(
+            NAMESPACE["lookup_game"](index, "game.exe", "/games/first/game.exe"),
+            ("1", "First"),
+        )
+        self.assertIsNone(
+            NAMESPACE["lookup_game"](index, "game.exe", "/games/unknown/game.exe")
+        )
 
     def test_active_game_is_preferred(self):
         exes = {"alpha.exe": 10, "beta.exe": 20}
@@ -556,6 +591,28 @@ class HydraRpcTests(unittest.TestCase):
             NAMESPACE["resolve_game"]("emulator:retroarch:rom", info, {}, {}, cfg)
         )
 
+    def test_blocklist_names_match_emulator_profile_and_display_name(self):
+        cfg = dict(NAMESPACE["DEFAULT_CONFIG"])
+        cfg["blocklist_ids"] = set()
+        cfg["blocklist_names"] = {"retroarch"}
+        cfg["rich_activity"] = {}
+        info = {
+            "kind": "emulator",
+            "emulator": "retroarch",
+            "rom_name": "Super Mario World",
+            "rom_path": "/roms/Super Mario World.sfc",
+            "pid": 42,
+            "sources": set(),
+        }
+
+        # "RetroArch" in the config is case-folded to the profile name.
+        self.assertIsNone(
+            NAMESPACE["resolve_game"]("emulator:retroarch:rom", info, {}, {}, cfg)
+        )
+        keys = NAMESPACE["emulator_blocklist_keys"](info)
+        self.assertIn("retroarch", keys)
+        self.assertIn("super mario world", keys)
+
     def test_game_blocklists_are_applied_after_mapping(self):
         cfg = dict(NAMESPACE["DEFAULT_CONFIG"])
         cfg["blocklist_ids"] = {"123"}
@@ -572,21 +629,90 @@ class HydraRpcTests(unittest.TestCase):
 
     def test_session_start_reuses_matching_pid(self):
         start_ms = 123456789
-        sessions = {"example.exe": {"start_ms": start_ms, "pid": 42, "start_tick": 99}}
+        sessions = {
+            "boot-a:42:99:example.exe": {
+                "start_ms": start_ms,
+                "pid": 42,
+                "start_tick": 99,
+                "boot_id": "boot-a",
+            }
+        }
         game = {"exe": "example.exe", "pid": 42}
 
-        with patch.dict(NAMESPACE, {"get_process_start_tick": lambda _pid: 99}):
+        with patch.dict(NAMESPACE, {
+            "get_boot_id": lambda: "boot-a",
+            "get_process_start_tick": lambda _pid: 99,
+        }):
             self.assertEqual(NAMESPACE["session_start"](sessions, game), start_ms)
 
     def test_session_start_rejects_reused_pid(self):
         old_start_ms = 123456789
-        sessions = {"example.exe": {"start_ms": old_start_ms, "pid": 42, "start_tick": 99}}
+        sessions = {
+            "boot-a:42:99:example.exe": {
+                "start_ms": old_start_ms,
+                "pid": 42,
+                "start_tick": 99,
+                "boot_id": "boot-a",
+            }
+        }
         game = {"exe": "example.exe", "pid": 42}
 
-        with patch.dict(NAMESPACE, {"get_process_start_tick": lambda _pid: 100}):
+        with patch.dict(NAMESPACE, {
+            "get_boot_id": lambda: "boot-a",
+            "get_process_start_tick": lambda _pid: 100,
+        }):
             new_start_ms = NAMESPACE["session_start"](sessions, game)
 
         self.assertGreater(new_start_ms, old_start_ms)
+
+    def test_session_start_does_not_reuse_another_boot(self):
+        start_ms = 123456789
+        sessions = {
+            "boot-a:42:99:example.exe": {
+                "start_ms": start_ms,
+                "pid": 42,
+                "start_tick": 99,
+                "boot_id": "boot-a",
+            }
+        }
+        game = {"exe": "example.exe", "pid": 42}
+
+        with patch.dict(NAMESPACE, {"get_boot_id": lambda: "boot-b"}):
+            self.assertNotEqual(
+                NAMESPACE["session_start"](sessions, game, 99), start_ms
+            )
+
+    def test_session_start_keeps_same_basename_instances_separate(self):
+        first_start = 111111111
+        second_start = 222222222
+        sessions = {
+            "boot-a:42:99:game.exe": {
+                "start_ms": first_start,
+                "pid": 42,
+                "start_tick": 99,
+                "boot_id": "boot-a",
+            },
+            "boot-a:43:100:game.exe": {
+                "start_ms": second_start,
+                "pid": 43,
+                "start_tick": 100,
+                "boot_id": "boot-a",
+            },
+        }
+
+        with patch.dict(NAMESPACE, {"get_boot_id": lambda: "boot-a"}):
+            self.assertEqual(
+                NAMESPACE["session_start"](
+                    sessions, {"exe": "game.exe", "pid": 42}, 99
+                ),
+                first_start,
+            )
+            self.assertEqual(
+                NAMESPACE["session_start"](
+                    sessions, {"exe": "game.exe", "pid": 43}, 100
+                ),
+                second_start,
+            )
 
     def test_process_start_tick_is_available_for_current_process(self):
         tick = NAMESPACE["get_process_start_tick"](os.getpid())
@@ -756,14 +882,24 @@ class HydraRpcTests(unittest.TestCase):
 
     def test_session_start_accepts_precomputed_tick(self):
         start_ms = 123456789
-        sessions = {"example.exe": {"start_ms": start_ms, "pid": 42, "start_tick": 99}}
+        sessions = {
+            "boot-a:42:99:example.exe": {
+                "start_ms": start_ms,
+                "pid": 42,
+                "start_tick": 99,
+                "boot_id": "boot-a",
+            }
+        }
 
         with patch.dict(NAMESPACE, {
+            "get_boot_id": lambda: "boot-a",
             "get_process_start_tick": lambda _pid: (_ for _ in ()).throw(
                 AssertionError("must not read /proc again")),
         }):
             self.assertEqual(
-                NAMESPACE["session_start"](sessions, {"exe": "example.exe", "pid": 42}, 99),
+                NAMESPACE["session_start"](
+                    sessions, {"exe": "example.exe", "pid": 42}, 99
+                ),
                 start_ms,
             )
 
@@ -1224,7 +1360,6 @@ class HydraRpcTests(unittest.TestCase):
 
         RPCClient = NAMESPACE["RPCClient"]
         encode_frame = NAMESPACE["encode_frame"]
-        read_frame = NAMESPACE["read_frame"]
 
         mine, theirs = stdlib_socket.socketpair()
 
@@ -1287,8 +1422,18 @@ class HydraRpcTests(unittest.TestCase):
         real_open = open
         now_ms = 1_700_000_000_000
         sessions = {
-            "old.exe": {"start_ms": now_ms - 8 * 24 * 3600 * 1000, "pid": 1, "start_tick": 1},
-            "good.exe": {"start_ms": now_ms, "pid": 2, "start_tick": 2},
+            "boot:1:1:old.exe": {
+                "start_ms": now_ms - 8 * 24 * 3600 * 1000,
+                "pid": 1,
+                "start_tick": 1,
+                "boot_id": "boot",
+            },
+            "boot:2:2:good.exe": {
+                "start_ms": now_ms,
+                "pid": 2,
+                "start_tick": 2,
+                "boot_id": "boot",
+            },
             "broken.exe": {"nope": True},
         }
         written = {}
@@ -1316,7 +1461,7 @@ class HydraRpcTests(unittest.TestCase):
             NAMESPACE["save_sessions"](sessions)
 
         saved = json.loads(next(iter(written.values())))
-        self.assertEqual(set(saved), {"good.exe"})
+        self.assertEqual(set(saved), {"boot:2:2:good.exe"})
 
     def test_pid_disappearance_and_malformed_cmdlines(self):
         real_open = open
@@ -1526,6 +1671,22 @@ class HydraRpcTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertFalse(entries[0]["matched"])
         self.assertEqual(entries[0]["reason"], "blocklisted-exe")
+
+    def test_validate_config_rejects_invalid_rich_activity(self):
+        cfg = dict(NAMESPACE["DEFAULT_CONFIG"])
+        cfg["blocklist_ids"] = set()
+        cfg["blocklist_names"] = set()
+        cfg["hydra_markers"] = set()
+        cfg["emulators_enabled"] = False
+        cfg["emulator_application_ids"] = dict(NAMESPACE["DEFAULT_EMULATOR_APPLICATION_IDS"])
+        cfg["overrides"] = {}
+        cfg["rich_activity"] = {"details": 42}
+        probe = type("Probe", (), {"close": lambda self: None})()
+        with patch.object(NAMESPACE["RPCClient"], "_connect", return_value=probe):
+            self.assertFalse(
+                NAMESPACE["validate_config"](cfg, {"a.exe": ("1", "A")})
+            )
+        self.assertTrue(NAMESPACE["rich_activity_errors"](cfg["rich_activity"]))
 
     def test_validate_config_rejects_bad_socket_and_ids(self):
         cfg = dict(NAMESPACE["DEFAULT_CONFIG"])

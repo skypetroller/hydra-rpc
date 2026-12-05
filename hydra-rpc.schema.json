@@ -46,7 +46,48 @@
     "blocklist_names": {"type": "array", "items": {"type": "string"}},
     "activity_template": {"type": "string", "minLength": 1, "default": "{game_name}"},
     "emulator_activity_template": {"type": "string", "minLength": 1, "default": "{emulator_name}"},
-    "rich_activity": {"type": "object"},
+    "rich_activity": {
+      "type": "object",
+      "properties": {
+        "state": {"type": "string", "maxLength": 128},
+        "details": {"type": "string", "maxLength": 128},
+        "assets": {
+          "type": "object",
+          "properties": {
+            "large_image": {"type": "string", "maxLength": 128},
+            "large_text": {"type": "string", "maxLength": 128},
+            "small_image": {"type": "string", "maxLength": 128},
+            "small_text": {"type": "string", "maxLength": 128}
+          },
+          "additionalProperties": false
+        },
+        "party": {
+          "type": "object",
+          "properties": {
+            "id": {"type": "string", "maxLength": 128},
+            "size": {
+              "type": "array",
+              "items": {"type": "integer", "minimum": 0},
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        },
+        "buttons": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["label", "url"],
+            "properties": {
+              "label": {"type": "string", "minLength": 1, "maxLength": 32},
+              "url": {"type": "string", "pattern": "^https?://"}
+            }
+          }
+        },
+        "instance": {"type": "boolean"}
+      }
+    },
     "log_file": {"type": "string", "default": ""},
     "log_level": {"type": "string", "enum": ["debug", "info", "warning", "error"], "default": "info"},
     "overrides": {

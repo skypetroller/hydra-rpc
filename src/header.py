@@ -37,7 +37,12 @@ SESSION_CACHE = os.path.join(CACHE_DIR, "sessions.json")
 LOCK_PATH = os.path.join(CACHE_DIR, "instance.lock")
 
 DB_URL = "https://discord.com/api/v9/applications/detectable"
-UPDATE_URL = "https://raw.githubusercontent.com/skypetroller/hydra-rpc/main/hydra-rpc"
+# Fetch the latest signed release assets, not the mutable main branch. The
+# release workflow uploads all three files together, so the updater never sees
+# a script and its checksum/signature from different commits.
+UPDATE_URL = (
+    "https://github.com/skypetroller/hydra-rpc/releases/latest/download/hydra-rpc"
+)
 UPDATE_SHA_URL = UPDATE_URL + ".sha256"
 UPDATE_SIG_URL = UPDATE_SHA_URL + ".sig"
 # Ed25519 public keys trusted to sign hydra-rpc.sha256.sig (hex). The updater
@@ -48,7 +53,7 @@ UPDATE_PUBLIC_KEYS = (
     "0b7a4375377afe532cad965d6cee8d4e7e51bd6b93a8b7780d8ce69b254bf1b0",
 )
 CONFIG_VERSION = 1
-SCRIPT_VERSION = "1.2.4"
+SCRIPT_VERSION = "1.2.5"
 UPDATE_TIMEOUT = 30
 UPDATE_ATTEMPTS = 2
 UPDATE_RETRY_DELAY = 1
@@ -60,6 +65,10 @@ MAX_DB_BYTES = 64 << 20
 # Long-running watchers refresh the game database in the background-ish loop;
 # keep the floor high enough that db_ttl_seconds=0 cannot hammer the endpoint.
 DB_REFRESH_MIN_SECONDS = 3600
+# With no usable database at all (first run offline, or an unusable cache),
+# retry quickly with exponential backoff instead of waiting a full TTL.
+DB_EMPTY_RETRY_INITIAL_SECONDS = 60
+DB_EMPTY_RETRY_MAX_SECONDS = 3600
 SOCKET_CONNECT_TIMEOUT = 1
 HANDSHAKE_READ_TIMEOUT = 1
 ACTIVITY_ACK_TIMEOUT = 0.5

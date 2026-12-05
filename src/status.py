@@ -42,6 +42,13 @@ def validate_config(cfg, index):
     ok = True
     if not index:
         log("game database is empty; games will need overrides", "warning")
+    if cfg.get("_rich_activity_invalid"):
+        log("rich_activity is invalid; see the warnings above", "warning")
+        ok = False
+    else:
+        for rich_error in rich_activity_errors(cfg.get("rich_activity", {})):
+            log(rich_error, "warning")
+            ok = False
     for emulator in sorted(cfg.get("emulator_application_ids", {})):
         app_id = cfg["emulator_application_ids"][emulator]
         if cfg.get("emulators_enabled") and not app_id:
@@ -107,12 +114,17 @@ def describe_unmatched(exe, info, overrides, index, cfg):
                     + info["emulator"], "")
         if app_id in cfg["blocklist_ids"]:
             return ("blocklisted-app-id", app_id)
-        if info["rom_name"].casefold() in cfg["blocklist_names"]:
+        if emulator_is_blocked(info, cfg):
             return ("blocklisted-name", app_id)
         if cfg["hydra_only"] and "hydra" not in sources:
             return ("hydra-filtered: no Hydra marker", app_id)
         return ("unknown", app_id)
-    app = overrides.get(exe) or index.get(exe)
+    app = overrides.get(exe)
+    if not app:
+        path = info.get("path") if isinstance(info, dict) else None
+        app = lookup_game(index, exe, path)
+        if not app and index.get(exe):
+            return ("ambiguous executable basename: add an override", "")
     if not app:
         return ("unknown: not in database (add an override)", "")
     app_id, game_name = app
