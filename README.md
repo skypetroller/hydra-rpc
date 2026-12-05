@@ -21,7 +21,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and
   time without confusing a reused PID with the old game.
 - Supports custom activity names and optional Discord fields such as `details`, `state`,
   `assets`, and `buttons`.
-- Supports blocklists by executable, Discord application ID, or game name.
+- Supports blocklists by executable, Discord application ID, or game/emulator name.
 - Includes `--dry-run`, `--status` / `--status --json`, and `--validate-config`
   troubleshooting commands (detection table with match reasons, no Discord traffic).
 - Includes explicit `--check-update` and `--update` commands.
@@ -48,10 +48,12 @@ Game.exe running through Wine/Proton
        Vesktop or another arRPC client displays it
 ```
 
-The script checks for running `.exe` arguments every 5 seconds. The Discord game database
-is cached locally for 7 days; a long-running watcher refreshes it again after the TTL,
-with at least one hour between refresh attempts. Activities are refreshed periodically so a
-lost arRPC connection can be detected and restored.
+By default, the script checks for running `.exe` arguments every 5 seconds. The Discord
+game database is cached locally for 7 days; a long-running watcher refreshes it again
+after the TTL, with at least one hour between refresh attempts. If no usable database
+exists (for example, the first run is offline), the watcher retries after about a minute
+and backs off up to an hour instead of waiting for the full TTL. Activities are refreshed
+periodically so a lost arRPC connection can be detected and restored.
 
 Only processes owned by the same user are scanned. A `.exe` argument is reported only
 when the process shows Wine/Proton/UMU evidence (a loader in argv, the `.exe` as
@@ -302,7 +304,7 @@ Check for an update without changing anything:
 hydra-rpc --check-update
 ```
 
-Install the latest script from this repository:
+Install the latest signed release:
 
 ```sh
 hydra-rpc --update
@@ -368,9 +370,9 @@ diagnostics go to stderr). Top-level shape (`version: 1`):
 {
   "version": 1,
   "timestamp": "2026-10-15T12:00:00Z",
-  "script": {"path": "/usr/local/bin/hydra-rpc", "version": "1.1.0"},
+  "script": {"path": "/usr/local/bin/hydra-rpc", "version": "1.2.5"},
   "config_version": 1,
-  "db": {"url": "...", "cached_at": 1729000000, "cached_age_seconds": 3600, "entries": 10216},
+  "db": {"url": "...", "cached_at": 1729000000, "cached_age_seconds": 3600, "entries": 10154},
   "socket": {"found": true, "path": "/run/user/1000/discord-ipc-0", "attempts_tried": ["..."], "last_error": ""},
   "detected": [{"exe": "Game.exe", "app_id": "123", "game_name": "Game", "display_name": "Game", "pid": 1234, "kind": "wine", "matched_by": "database|override|emulator", "sources": []}],
   "skipped": [{"exe": "foo.exe", "pid": 1235, "kind": "wine", "reason": "unknown: ...", "app_id": "", "sources": []}],
@@ -384,7 +386,8 @@ renames or removals fail loudly. Additive fields are allowed but should be
 announced in the changelog. `version: 1` marks the shape; bump it only with a
 breaking change.
 
-Validate config, database, socket, and application-ID formats:
+Validate config (including `rich_activity`), database, socket, and application-ID
+formats:
 
 ```sh
 hydra-rpc --validate-config
@@ -402,7 +405,9 @@ hydra-rpc --validate-config
             with the visible exe name
      yes -> 3. Is it in Discord's detectable database?
 3. hydra-rpc --status  (look for "unknown: not in database")
-     no  -> add an "overrides" entry with the exe + Discord application ID
+     no  -> if the reason says "ambiguous executable basename", add an
+            "overrides" entry for the exe + Discord application ID; otherwise
+            add an override for the missing game
      yes -> 4. Is arRPC connected?
 4. hydra-rpc --validate-config; ls -l "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/discord-ipc-*
      no socket -> start arRPC / enable WebRichPresence (arRPC) in Vesktop,
@@ -539,6 +544,13 @@ work inside `rich_activity`:
 
 The application ID remains the game's Discord application, so a client may use the
 registered application name when displaying the activity.
+
+`rich_activity` values are validated: text fields are limited to 128 characters,
+`assets` accepts only `large_image`, `large_text`, `small_image`, and `small_text`,
+`party.size` is a `[current, max]` pair of non-negative integers, `buttons` holds at
+most two `{label, url}` entries with `http(s)` URLs, and `instance` is a boolean.
+`--validate-config` reports invalid or reserved fields; the watcher logs the problem
+and ignores the invalid block rather than sending it to Discord.
 
 ### Ignoring games
 
