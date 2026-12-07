@@ -57,9 +57,10 @@ jobs:
       - name: Verify config schema
         run: python3 scripts/check_config_schema.py
       - name: Verify updater checksum file is fresh
-        # Policy: hydra-rpc.sha256 is committed so the updater can verify
-        # against raw.githubusercontent.com. Regenerate with `make sha256`
-        # whenever hydra-rpc changes; this job fails if it is stale.
+        # Policy: keep the bundle, checksum, and signature committed on main.
+        # hydra-rpc 1.2.4 and earlier still fetch this raw path; they can update
+        # to a release whose updater uses release assets. CI checks this file
+        # on main, and `make sha256` regenerates it whenever hydra-rpc changes.
         run: python3 scripts/check_sha.py --check
       - name: Verify update signature
         # hydra-rpc.sha256.sig is signed locally (key never leaves the
@@ -85,8 +86,17 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "hydra-rpc ${{ github.ref_name }}" \
-            --notes-file release-notes.md \
+          # A prerelease tag such as v1.3.0-rc1 is marked as a GitHub
+          # pre-release. /releases/latest ignores it, so normal updaters stay
+          # on the newest stable release.
+          args=(
+            --title "hydra-rpc ${TAG_NAME}"
+            --notes-file release-notes.md
+          )
+          if [[ "$TAG_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" "${args[@]}" \
             hydra-rpc hydra-rpc.sha256 hydra-rpc.sha256.sig

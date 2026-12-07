@@ -1,6 +1,6 @@
 [project]
 name = "hydra-rpc"
-version = "1.2.5"
+version = "1.2.6"
 description = "Report Wine/Proton and emulator games to Discord via arRPC"
 requires-python = ">=3.11"
 license = { text = "MIT" }

@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.6] - 2026-12-07
+
+### Fixed
+
+- Removed a duplicate `hashlib` import from the bundled script; runtime
+  behavior is unchanged.
+
+### Changed
+
+- The updater accepts prerelease version suffixes such as `1.2.6-rc1` and
+  compares them by their base `X.Y.Z` version. Release tags containing a `-`
+  suffix are published as GitHub pre-releases, so `/releases/latest` keeps
+  normal updaters on the newest stable release.
+- Documented the legacy updater transition: installs running 1.2.4 or earlier
+  still update through the committed files on `main`, then switch to the
+  release-asset URLs. The bundle, checksum, and signature remain committed on
+  `main` until that path is retired.
+
 ## [1.2.5] - 2026-11-29
 
 ### Fixed

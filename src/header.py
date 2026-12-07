@@ -11,7 +11,6 @@ import argparse
 import base64
 import copy
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -53,7 +52,7 @@ UPDATE_PUBLIC_KEYS = (
     "0b7a4375377afe532cad965d6cee8d4e7e51bd6b93a8b7780d8ce69b254bf1b0",
 )
 CONFIG_VERSION = 1
-SCRIPT_VERSION = "1.2.5"
+SCRIPT_VERSION = "1.2.6"
 UPDATE_TIMEOUT = 30
 UPDATE_ATTEMPTS = 2
 UPDATE_RETRY_DELAY = 1

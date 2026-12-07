@@ -25,10 +25,18 @@ def read_limited(response, limit, label):
 
 
 def parse_version(text):
-    """Return a comparable (major, minor, patch) tuple or None."""
+    """Return a comparable (major, minor, patch) tuple or None.
+
+    A semver prerelease suffix is accepted but ignored for ordering: a
+    pre-release tag compares as its base version. GitHub's
+    ``releases/latest`` excludes pre-releases, so they only reach users who
+    install them manually.
+    """
     if not isinstance(text, str):
         return None
-    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text.strip())
+    match = re.fullmatch(
+        r"v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", text.strip()
+    )
     if not match:
         return None
     return tuple(int(part) for part in match.groups())

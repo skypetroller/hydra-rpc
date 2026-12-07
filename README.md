@@ -339,6 +339,11 @@ separately instead of treating them as "not signed". The updater downloads the
 `releases/latest/download/...` assets, so it never sees a script, checksum, and
 signature from different commits.
 
+Installs running 1.2.4 or earlier still check the legacy `main` branch. The
+signed bundle, checksum, and signature remain committed and CI-verified on
+`main` so those installs can update to a release-asset build; 1.2.5 and newer
+then use `releases/latest/download/...`.
+
 Downloaded update metadata, the script, and the game database are size-capped,
 so a malformed or hostile response cannot exhaust memory. Releases attach
 `hydra-rpc`, `hydra-rpc.sha256`, and `hydra-rpc.sha256.sig`.
@@ -370,7 +375,7 @@ diagnostics go to stderr). Top-level shape (`version: 1`):
 {
   "version": 1,
   "timestamp": "2026-10-15T12:00:00Z",
-  "script": {"path": "/usr/local/bin/hydra-rpc", "version": "1.2.5"},
+  "script": {"path": "/usr/local/bin/hydra-rpc", "version": "1.2.6"},
   "config_version": 1,
   "db": {"url": "...", "cached_at": 1729000000, "cached_age_seconds": 3600, "entries": 10154},
   "socket": {"found": true, "path": "/run/user/1000/discord-ipc-0", "attempts_tried": ["..."], "last_error": ""},
@@ -653,8 +658,13 @@ verifies (including its `version X.Y.Z` line); `make sign` signs it into
 included in the shipped script. Commit the bundle, checksum, and signature
 together; CI fails when the signature is stale (`scripts/check_sig.py`). The
 public half is embedded in the script (`UPDATE_PUBLIC_KEYS`, fingerprint
-`1215387a4796f96d`). Tagging `vX.Y.Z` publishes a GitHub Release with the three
-files as assets (see `.github/workflows/release.yml`).
+`1215387a4796f96d`). Tagging `vX.Y.Z` publishes a stable GitHub Release with
+the three files as assets (see `.github/workflows/release.yml`). Keep those
+three files committed on `main` until the legacy updater path used by 1.2.4
+and earlier is retired. Use a prerelease tag such as `vX.Y.Z-rc1` for risky
+builds: the workflow marks tags with a `-` suffix as GitHub pre-releases,
+which `releases/latest` ignores, so normal updaters stay on the stable
+release.
 
 Tests and lint run automatically for pushes and pull requests through GitHub
 Actions; workflow actions are pinned by commit SHA.

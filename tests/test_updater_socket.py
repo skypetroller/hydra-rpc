@@ -300,8 +300,10 @@ class UpdaterVersionParsingTests(unittest.TestCase):
         parse = NAMESPACE["parse_version"]
         self.assertEqual(parse("1.2.3"), (1, 2, 3))
         self.assertEqual(parse("v1.2.3"), (1, 2, 3))
+        self.assertEqual(parse("1.2.3-rc1"), (1, 2, 3))
+        self.assertEqual(parse("v1.2.3-beta.2"), (1, 2, 3))
         self.assertIsNone(parse("1.2"))
-        self.assertIsNone(parse("1.2.3-rc1"))
+        self.assertIsNone(parse("1.2.3-"))
         self.assertIsNone(parse(None))
 
     def test_version_from_checksum_body(self):
